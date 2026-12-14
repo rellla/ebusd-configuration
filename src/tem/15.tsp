@@ -60,7 +60,7 @@ namespace _15 {
   //   Used for values longer than one parameter: the answer is the raw data without command/max/min,
   //   II selects the part. Writes use PBSB 0623 with the same address bytes, followed by the data.
   //   Holidays 03-071 (heating circuit): parts 0x00..0x02 = holiday period 1..3, 10 bytes each
-  //   (start DAY, end DAY, 6 bytes unused). Like the room display, they are read and written as one
+  //   (start and end as days since 30.12.1899, 6 bytes unused). Like the room display, they are read and written as one
   //   chained message with all three periods.
   //
   // Time programs
@@ -148,7 +148,23 @@ namespace _15 {
   enum Values_EhpType {
     none: 0,
     controllable_without_protection: 1,
+    heat_pump_without_cooling: 5,
+    heat_pump_with_cooling: 6,
   }
+
+  enum Values_Weekday {
+    Sunday: 0,
+    Monday: 1,
+    Tuesday: 2,
+    Wednesday: 3,
+    Thursday: 4,
+    Friday: 5,
+    Saturday: 6,
+  }
+
+  /** Date as number of days since 30.12.1899 (spreadsheet epoch). ebusd's DAY counts from 01.01.1900 and would show the date 2 days late. */
+  @unit("d")
+  scalar temdate extends UIN;
 
   enum Values_EhpApplicationType {
     inactive: 0,
@@ -414,26 +430,26 @@ namespace _15 {
   /** Holiday periods 1..3 (0 = empty) */
   model holidays {
     /** Start of period 1 */
-    start1: DAY;
+    start1: temdate;
 
     /** End of period 1 */
-    end1: DAY;
+    end1: temdate;
 
     @maxLength(6) ign1: IGN;
 
     /** Start of period 2 */
-    start2: DAY;
+    start2: temdate;
 
     /** End of period 2 */
-    end2: DAY;
+    end2: temdate;
 
     @maxLength(6) ign2: IGN;
 
     /** Start of period 3 */
-    start3: DAY;
+    start3: temdate;
 
     /** End of period 3 */
-    end3: DAY;
+    end3: temdate;
 
     @maxLength(6) ign3: IGN;
   }
@@ -3308,10 +3324,10 @@ namespace _15 {
     @inherit(r)
     @ext(0x06, 0x90, 0x00, 0x50)
     model HmManualModeTempSetpoint {
-      parameters: parameter1;
+      parameters: parameter_temp1;
 
       /** Setpoint for the heat generator flow temperature in manual mode. */
-      temp: temp10;
+      temp: temp1;
     }
 
     /** Manual mode setpoint 06-016 */
@@ -3319,7 +3335,7 @@ namespace _15 {
     @ext(0x06, 0x90, 0x00, 0x50)
     model HmManualModeTempSetpointWrite {
       /** Setpoint for the heat generator flow temperature in manual mode. */
-      temp: temp10;
+      temp: temp1;
     }
 
     /** Heat manager application type 06-076 */
@@ -3761,7 +3777,7 @@ namespace _15 {
       parameters: parameter1;
 
       /** Date */
-      date: DAY;
+      date: temdate;
     }
 
     /** Time 02-072 */
@@ -3778,10 +3794,13 @@ namespace _15 {
     @inherit(r)
     @ext(0x02, 0xc9, 0x00, 0x40)
     model GlobalWeekday {
-      parameters: parameter_wd;
+      parameters: parameter1;
 
-      /** Weekday */
-      day: BDY;
+      /** Weekday (0 = Sunday) */
+      @values(Values_Weekday)
+      day: UCH;
+
+      @maxLength(1) ign: IGN;
     }
 
     /** Save sensor configuration 04-000 */
