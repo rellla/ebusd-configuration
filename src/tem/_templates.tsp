@@ -10,11 +10,11 @@ namespace Tem;
 alias MF = 0x10; // Ebus.Id.Values_manufacturers.TEM
 // Bartl TEM
 
-/** Datentyp */
+/** Data type */
 @values(Values_type)
 scalar type extends UCH;
 
-/** Einheit */
+/** Unit */
 @values(Values_unit)
 scalar unit extends UCH;
 
@@ -24,11 +24,11 @@ scalar maxs extends SIN;
 /** Minimum */
 scalar mins extends SIN;
 
-/** Maximum (Teiler 10) */
+/** Maximum (divisor 10) */
 @divisor(10)
 scalar maxs_10 extends SIN;
 
-/** Minimum (Teiler 10) */
+/** Minimum (divisor 10) */
 @divisor(10)
 scalar mins_10 extends SIN;
 
@@ -38,47 +38,146 @@ scalar wd extends BDY;
 /** Range */
 scalar range extends SCH;
 
-/** Kommando */
+/** Command */
 model command {
   tem_p: TEM_P;
   type: type;
   unit: unit;
 }
 
-/** Temperatur */
+/** Temperature */
 @unit("°C")
 scalar temp1 extends SIN;
 
-/** Temperatur */
+/** Temperature */
 model temp1_1b {
   sch: SCH;
   @maxLength(1) ign: IGN;
 }
 
-/** Temperatur (Teiler 10) */
+/** Temperature (divisor 10) */
 @unit("°C")
 @divisor(10)
 scalar temp10 extends SIN;
 
-/** Temperatur (Teiler 10K) */
+/** Temperature difference (divisor 10) */
 @unit("K")
 @divisor(10)
 scalar temp10K extends SIN;
 
-/** Temperatur (Teiler 2) */
+/** Temperature (divisor 2) */
 @unit("°C")
 @divisor(2)
 scalar temp2 extends SIN;
-
-/** Temperatur (Teiler 256) */
-@unit("°C")
-scalar temp256 extends D2B;
 
 /** Maximum */
 scalar max_temp1 extends temp1;
 
 /** Minimum */
 scalar min_temp1 extends temp1;
+
+/** Temperature (divisor 2) in one signed byte */
+@unit("°C")
+@divisor(2)
+scalar temp2_sch extends SCH;
+
+/** Temperature (divisor 2) in the low byte, the high byte is not used */
+model temp2_1b {
+  sch: temp2_sch;
+  @maxLength(1) ign: IGN;
+}
+
+/** ParameterTemp2 with one byte values */
+model parameter_temp2_1b {
+  command: command;
+  max: temp2_1b;
+  min: temp2_1b;
+}
+
+/** One byte value in the low byte, the high byte is not used */
+model b1<T> {
+  value: T;
+  @maxLength(1) ign: IGN;
+}
+
+/** Parameter with one byte limits (the high byte of min holds the step) */
+model parameter_b1<T> {
+  command: command;
+  max: b1<T>;
+  min: b1<T>;
+}
+
+/** Temperature in one signed byte */
+@unit("°C")
+scalar temp1_sch extends SCH;
+
+/** Temperature difference (divisor 10) in one signed byte */
+@unit("K")
+@divisor(10)
+scalar temp10K_sch extends SCH;
+
+/** Temperature (divisor 2) in one unsigned byte */
+@unit("°C")
+@divisor(2)
+scalar temp2_uch extends UCH;
+
+/** Temperature difference (divisor 2) in one unsigned byte */
+@unit("K")
+@divisor(2)
+scalar temp2K_uch extends UCH;
+
+/** Temperature difference (divisor 10) in one unsigned byte */
+@unit("K")
+@divisor(10)
+scalar temp10K_uch extends UCH;
+
+/** Minutes (divisor 10) in one unsigned byte */
+@unit("min")
+@divisor(10)
+scalar mins10_uch extends UCH;
+
+/** Hours (divisor 2) in one unsigned byte */
+@unit("h")
+@divisor(2)
+scalar hours2_uch extends UCH;
+
+/** Hours (divisor 10) in one unsigned byte */
+@unit("h")
+@divisor(10)
+scalar hours10_uch extends UCH;
+
+/** Flow rate (divisor 10) in one unsigned byte */
+@unit("l/min")
+@divisor(10)
+scalar flow10_uch extends UCH;
+
+/** Gradient (divisor 10) in one unsigned byte */
+@unit("K/min")
+@divisor(10)
+scalar gradient10_uch extends UCH;
+
+/** Days (divisor 10) in one unsigned byte */
+@unit("d")
+@divisor(10)
+scalar days10_uch extends UCH;
+
+/** Minutes (divisor 2) in one unsigned byte */
+@unit("min")
+@divisor(2)
+scalar mins2_uch extends UCH;
+
+/** Minutes (divisor 2) in the low byte, the high byte is not used */
+model mins2_1b {
+  uch: mins2_uch;
+  @maxLength(1) ign: IGN;
+}
+
+/** ParameterMins2 with one byte values */
+model parameter_mins2_1b {
+  command: command;
+  max: mins2_1b;
+  min: mins2_1b;
+}
 
 /** Maximum */
 model max_temp1_1b {
@@ -217,114 +316,61 @@ model parameter_range {
   max_1: min_range;
 }
 
-/** Binary Time */
-scalar btime extends BTI;
-
-/** Binary Date */
-scalar bdate extends BDA;
-
 /** Status */
 scalar status extends UIN;
 
-/** Betriebsstunden (Teiler 10) */
+/** Minutes of an operating hours counter (one HCD byte, 0 - 59) */
+@unit("min")
+scalar hcd_minutes extends UCH;
+
+/** Operating hours */
 @unit("h")
-@divisor(100)
-scalar hcd100 extends HCD;
+scalar hcd_hours extends HCD3;
 
-/** Zeitprogramm 2 Stunden */
-model tp_2h {
-  bi: BI0;
-  bi_1: BI1;
-  bi_2: BI2;
-  bi_3: BI3;
-  bi_4: BI4;
-  bi_5: BI5;
-  bi_6: BI6;
-  bi_7: BI7;
-}
+/** Operating hours counter: hours and minutes */
+model hours_minutes {
+  /** Minutes */
+  minutes: hcd_minutes;
 
-/** Zeitprogramm 8 Stunden */
-model tp_8h {
-  tp_2h: tp_2h;
-  tp_2h_1: tp_2h;
-  tp_2h_2: tp_2h;
-  tp_2h_3: tp_2h;
-}
-
-/** Zeitprogramm 20 Stunden */
-model tp_20h {
-  tp_2h: tp_2h;
-  tp_2h_1: tp_2h;
-  tp_2h_2: tp_2h;
-  tp_2h_3: tp_2h;
-  tp_2h_4: tp_2h;
-  tp_2h_5: tp_2h;
-  tp_2h_6: tp_2h;
-  tp_2h_7: tp_2h;
-  tp_2h_8: tp_2h;
-  tp_2h_9: tp_2h;
-}
-
-/** Modus Zeitprogramm */
-model tp_mode {
-  uch: UCH;
-  uch_1: UCH;
-  uch_2: UCH;
-  uch_3: UCH;
-  uch_4: UCH;
-  uch_5: UCH;
-  uch_6: UCH;
-  uch_7: UCH;
-  uch_8: UCH;
-  @maxLength(1) ign: IGN;
-}
-
-/** Zeitprogramm Woche */
-model tp_week {
-  tp_20h: tp_20h;
-  tp_20h_1: tp_20h;
-  tp_20h_2: tp_20h;
-  tp_20h_3: tp_20h;
-  tp_20h_4: tp_20h;
-  tp_20h_5: tp_20h;
-  tp_20h_6: tp_20h;
-  tp_20h_7: tp_20h;
-  tp_8h: tp_8h;
-}
-
-/** Zeitprogramm komplett */
-model tp_all {
-  tp_mode: tp_mode;
-  tp_20h: tp_20h;
-  tp_20h_1: tp_20h;
-  tp_20h_2: tp_20h;
-  tp_20h_3: tp_20h;
-  tp_20h_4: tp_20h;
-  tp_20h_5: tp_20h;
-  tp_20h_6: tp_20h;
-  tp_20h_7: tp_20h;
-  tp_8h: tp_8h;
+  /** Operating hours */
+  hours: hcd_hours;
 }
 
 enum Values_type {
   none: 0x00,
+  signed: 0x01,
   on_off: 0x02,
-  Zeit: 0x04,
+  number: 0x04,
   selection: 0x09,
-  Temperatur: 0x0d,
-  Dauer: 0x40,
-  TemperaturSchwelle: 0x4d,
-  TemperaturSoll: 0x8d,
+  temperature: 0x0d,
+  decimal_2: 0x0e,
+  counter: 0x1d,
+  time_program: 0x1e,
+  duration: 0x40,
+  temperature_threshold: 0x4d,
+  setpoint: 0x80,
+  temperature_setpoint: 0x8d,
   range: 0xc0,
+  range_signed: 0xc1,
 }
 
 enum Values_unit {
   none: 0x00,
-  _C: 0x02,
+  °C: 0x02,
   K: 0x04,
-  __0: 0x08,
+  V: 0x06,
+  `%`: 0x08,
   h: 0x0a,
   min: 0x0c,
   kW: 0x10,
-  hh_mm: 0x2a,
+  kWh: 0x12,
+  `K/min`: 0x1c,
+  code: 0x22,
+  d: 0x26,
+  date: 0x28,
+  `hh:mm`: 0x2a,
+  `l/min`: 0x34,
+  `K/d`: 0x38,
+  MWh: 0x3c,
+  per_pulse: 0x44,
 }
