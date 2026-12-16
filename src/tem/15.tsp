@@ -7,3674 +7,3824 @@ using Ebus.Str;
 namespace Tem;
 
 namespace _15 {
-  // Bartl WP Eco 6S-HG from PR 129
-  // Globalfunktionen Menü Einstellungen MasterFB (Fachmann)
-  // Passwort etc.
-  // Wärmepumpe Ping für MasterFB Display
-  // Wärmepumpe Menü Soll-Ist MasterFB
-  // Wärmepumpe Einstellungen MasterFB
-  // Wärmepumpe Menü Einstellungen MasterFB (Fachmann)
-  // [expertlevel]r,verzoegerung_nd_stoerung1,Verzögerung Niederdruckstörung? 15-037,990002,parameters,parameter1,time,UIN,2,min
-  // Wärmepumpe Relaisausgänge
-  // Wärmepumpe Relaisausgänge (Fachmann)
-  // Warmwasser Ping für MasterFB Display
-  // Warmwasser Zeitprogramme
-  // Warmwasser Menü Soll-Ist MasterFB
-  // Warmwasser Menü Einstellungen MasterFB
-  // Warmwasser Menü Einstellungen MasterFB (Fachmann)
-  // Warmwasser Relaisausgänge
-  // Heizkreis Ping für MasterFB Display
-  // Heizkreis Zeitprogramme
-  // Heizkreis Menü Soll-Ist MasterFB
-  // Heizkreis Einstellungen MasterFB
-  // Heizkreis Menü Einstellungen MasterFB (Fachmann)
-  // Heizkreis Relaisausgänge
-  // Wärmemanager Ping für MasterFB Display
-  // Wärmemanager Menü Soll-Ist MasterFB
-  // Wärmemanager Menü Einstellungen MasterFB
-  // Wärmemanager Menü Einstellungen MasterFB (Fachmann)
-  // Wärmemanager Relaisausgänge (Fachmann)
-  // Globalfunktionen Ping für MasterFB Display
-  // Globalfunktionen Menü Soll-Ist MasterFB
-  // Globalfunktionen Menü Einstellungen MasterFB
-  // Globalfunktionen Menü Einstellungen MasterFB (Fachmann)
-  // Globalfunktionen Relaisausgänge
-  // Globalfunktionen Relaisausgänge (Fachmann)
+  // TEM heat pump manager (Bartl heat pumps, e.g. WP Eco 6S-HG from PR 129, ECO 5 LS/HG)
+  //
+  // Addresses
+  //   The manager answers as slave 0x15. Its master address is 0x10 (slave = master + 5), so writes are
+  //   master-master telegrams to 0x10, just like the ones sent by the room display.
+  //
+  // Parameter numbers
+  //   Every value has a parameter number GG-PPP as shown on the display, e.g. 03-051.
+  //   GG is the parameter group (00..31), PPP the number within the group (000..127).
+  //   Both are written as plain numbers into one byte each, e.g. group 21 -> 0x15, group 23 -> 0x17.
+  //   Groups used here: 00 actual values, 01 setpoints/outputs, 02 states/counters/clock, 03 heating circuit,
+  //   04 global settings, 05 hot water, 06 heat manager, 07 heating circuit (mixer), 08 solar, 09/10 heat
+  //   generator, 15 heat pump, 17 energy/flow meter, 21 energy meter flow, 22 outputs, 23 energy counters.
+  //
+  // Modules
+  //   The same parameter number exists in several function modules (e.g. 02-053 is the state of the 1st and
+  //   of the 2nd heat generator), so every request also names the module:
+  //     0x00 global functions
+  //     0x02 heat pump (1st heat generator)
+  //     0x04 2nd heat generator (e.g. electric heater)
+  //     0x0a heating circuit
+  //     0x0e hot water
+  //     0x10 heat manager
+  //
+  // Read a single value (PBSB 0621)
+  //   QQ 15 06 21 04 GG PP II MM
+  //     GG  parameter group
+  //     PP  0x80 | PPP (bit 7 is always set)
+  //     II  index of a sub element, 00 for single values
+  //     MM  0x40 | module (bit 6 selects addressing by parameter number, see menu addressing below)
+  //   Answer: header, max, min, value (templates header, limits, limits1 in _templates.tsp)
+  //     header   parameter number (2 bytes, ebusd type TEM_P): (GG << 7) | PPP little endian, the upper
+  //              bits are flags (0x8000 seen for actual values and states, 0x4000 for settings),
+  //              data type (1 byte), unit (1 byte)
+  //              type: low nibble = format, upper bits = kind of value:
+  //                    0x00 unsigned, 0x01 signed byte, 0x02 on/off, 0x04 unsigned number (2 bytes),
+  //                    0x09 selection, 0x0d 1 decimal (2 bytes, divisor 10), 0x0e 2 decimals (divisor 100),
+  //                    0x1d counter, 0x1e time program;
+  //                    0x40 threshold/duration, 0x80 setpoint, 0xc0 range (e.g. 0x4d, 0x8d, 0xc1)
+  //              unit: 0x00 none, 0x02 °C, 0x04 K, 0x06 V, 0x08 %, 0x0a h, 0x0c min, 0x10 kW, 0x12 kWh,
+  //                    0x1c K/min, 0x22 code, 0x26 d, 0x28 date, 0x2a hh:mm, 0x34 l/min, 0x38 K/d,
+  //                    0x3c MWh, 0x44 per pulse (17-001, l or kWh depending on 17-000)
+  //     max/min  limits of the value, 2 bytes each, little endian.
+  //              One byte values (format 0x00/0x01 with small limits) use the low byte only. The high byte
+  //              of min then holds the step: 0x00 = 1, 0x01 = 0.5, 0x09 = 0.1, e.g. 15-037
+  //              "fa 00 00 01" = 0..125.0 min in steps of 0.5. Format 0x01 is signed: "ff" is -1.
+  //              Selections (format 0x09) use max | (min << 16) as bit mask of the selectable values,
+  //              e.g. 04-045 "11 02 22 01" = 0x01220211 = values 0, 4, 9, 17, 21, 24. The current value
+  //              may be outside the mask (09-007 reads 9 with mask 0, 5, 6).
+  //     value    2 bytes little endian, scaled like max/min, e.g. temp10 = SIN / 10: d7 00 = 21.5 °C;
+  //              one byte values use the low byte; counters (02-080, 02-081) are HCD (4 bytes BCD)
+  //              with 1 byte each for max/min
+  //   Example: 10 15 06 21 04 03 b3 00 4a reads 03-051 (normal room temperature) of the heating circuit.
+  //
+  // Write a single value (PBSB 0623)
+  //   QQ 10 06 23 NN GG PP II MM <value>
+  //   Same address bytes as for reading, followed by the new value in the same encoding as the answer.
+  //   Example: 10 10 06 23 06 03 b3 00 4a d7 00 sets 03-051 to 21.5 °C.
+  //
+  // Read a block (PBSB 0622)
+  //   QQ 15 06 22 04 GG PP II MM
+  //   Used for values longer than one parameter: the answer is the raw data without header/max/min,
+  //   II selects the part. Writes use PBSB 0623 with the same address bytes, followed by the data.
+  //   Holidays 03-071 (heating circuit): parts 0x00..0x02 = holiday period 1..3, 10 bytes each
+  //   (start and end as days since 31.12.1899, 6 bytes unused, empty periods read as 2). They are read as
+  //   one chained message.
+  //
+  // Time programs
+  //   Heating circuit (module 0x0a): 03-061, 03-062, 03-063 = heating program 1..3
+  //   Hot water (module 0x0e): 05-061 hot water, 05-062 legionella protection, 05-064 circulation
+  //   Each program consists of 10 parts, read with 0622 and written with 0623:
+  //     part 0x00      assignment, 10 bytes
+  //     part 0x01..08  day programs, 10 bytes each
+  //     part 0x09      day programs, 4 bytes
+  //   Part 0x00:
+  //     byte 0     number of different day programs - 1 (0x00..0x06)
+  //     byte 1     number of day blocks (groups of more than one day with the same day program)
+  //     byte 2..8  day program used on Mo, Tu, We, Th, Fr, Sa, Su
+  //     byte 9     0x00
+  //     e.g. 0x03 0x03 0x00 0x00 0x01 0x01 0x02 0x02 0x03 0x00: Mo+Tu, We+Th, Fr+Sa, Su
+  //   Parts 0x01..0x09 are one chain of 84 bytes = 7 slots of 12 bytes. Each slot is one day program
+  //   from 00:00 to 24:00 with 1 bit per 15 minutes, bit 0 of the first byte = 00:00-00:15.
+  //   The slots do not end at part boundaries (part 0x02 starts with the last 2 bytes of slot 0).
+  //   Slots 0..n-1 hold day programs 0..n-1, the remaining slots are not used. The room display fills
+  //   them with copies (e.g. 0 1 2 3 2 1 0 or 0 1 2 3 0 0 0), the manager may return them as zero.
+  //   The manager may renumber the day programs after a write, e.g. written Mo..Su = 0 0 0 0 3 2 1 was
+  //   read back as 0 0 0 0 1 2 3 with the slots moved accordingly. There is no fixed order though:
+  //   05-064 set on the display reads Mo..Su = 1 0 0 0 0 0 0, so the slots are always taken by number.
+  //   Identical day programs are not merged: the assignment in part 0 alone defines the day blocks.
+  //   Therefore every program is read as one chained message (part length 10), decoded as assignment
+  //   plus day programs program0..program6. The room display always writes all parts and reads them back.
+  //   Chained writes are not possible: ebusd requires 2 spare bytes per chain and one length for all parts,
+  //   which does not fit 3 x 10 bytes (holidays) or 9 x 10 + 4 bytes (time programs). Therefore every part
+  //   has its own write message (...WritePart0..9 as raw hex, holidays per period). The manager only takes
+  //   over complete writes: a time program needs all parts, part 0 first (tested with 05-064), the holidays
+  //   need all 3 periods, period 1 first (tested with 03-071, a single period is ignored).
+  //   Reading the program number itself with 0621 (e.g. 03-061) answers type 0x1e with value 0x0001
+  //   for the heating and 0x0003 for the hot water programs (meaning unknown).
+  //
+  // Access level
+  //   Most settings are only accessible on the expert level. Without an active expert code the manager
+  //   answers "ff 9f" (also returned for parameters not available in the module). The current level is read from 04-043 (0 user, 2 expert), the
+  //   messages of the expert level are therefore conditioned on Globals.GlobalAccessLevel.
+  //   The expert level is entered by writing the code to 04-042 (0..999). It falls back to the user level
+  //   after a timeout or when a wrong code is written. Reading 04-042 does not show the code.
+  //
+  // Menu addressing (not used here)
+  //   The room display also uses a second scheme: QQ 15 06 21 04 <page> <0x80|entry> 00 <module>, i.e.
+  //   module without bit 6 and the position of the value on a menu page (pages 0x63..0x7d).
+  //   The position depends on access level, software version and configuration, so it is not suitable
+  //   for a configuration file.
+  //
+  // Notes
+  //   Energy values (17-xxx, 21-xxx, 23-xxx) need a flow meter, otherwise they are meaningless.
+  //   Messages of the 2nd heat generator answer with an error if it is not present.
 
-  enum Values_status {
-    User_Level: 0,
-    Expert_Level: 2,
+  enum Values_OnOff {
+    off: 0,
+    on: 1,
   }
 
-  enum Values_status_1 {
-    Abgeschaltet: 0,
-    Heizbetrieb: 1,
-    Vorlauf_Heizbetrieb: 2,
-    Extern_gesperrt: 3,
-    Kuehlbetrieb: 4,
-    Vorlaufzeit_Kuehlbetrieb: 5,
-    Vorlaufzeit_Abtaubetrieb: 6,
-    Abtaubetrieb: 7,
-    Stoerung: 8,
-    Abtropfen: 9,
-    DT_UEberwachung: 10,
-    Abtau_Vorheizung: 11,
-    Abtauen_1: 12,
+  /** compressor output, values 1/2 assumed from the maximum 2 reported by the manager */
+  enum Values_EhpCompressor {
+    off: 0,
+    stage_1: 1,
+    stage_2: 2,
   }
 
-  enum Values_status_2 {
-    Aus: 0,
-    Automatik: 1,
-    Handbetrieb_Heizen: 2,
-    Handbetrieb_Kuehlen: 3,
-    Waermequellenpumpe: 6,
+  enum Values_GlobalCommands {
+    no_function: 0,
+    clear_datalogger: 4,
+    device_reset: 9,
+    clear_error_memory: 17,
+    unlock: 21,
+    oem_unlock: 24,
   }
 
-  enum Values_status_3 {
-    Abgeschaltet: 0,
-    Heizbetrieb: 1,
-    Vorlauf_Heizbetrieb: 2,
-    Extern_gesperrt: 3,
-    Kuehlbetrieb: 4,
-    Vorlaufzeit_Kuehlbetrieb: 5,
-    Vorlaufzeit_Abtaubetrieb: 6,
-    Abtaubetrieb: 7,
-    Stoerung: 8,
-    Abtropfen: 9,
-    DT_UEberwachung: 10,
-    Abtau_Vorheizung: 11,
-    Abtauen_1: 12,
+  enum Values_GlobalAccessLevel {
+    user: 0,
+    expert: 2,
   }
 
-  enum Values_status_4 {
-    kein_Waermeerzeuger_aktiv: 0,
-    Steuerbarer_Waermeerzeuger_ohne_Schutzfunktion: 1,
+  enum Values_EhpOperatingState {
+    off: 0,
+    heating: 1,
+    heating_prerun: 2,
+    externally_locked: 3,
+    cooling: 4,
+    cooling_prerun: 5,
+    defrost_prerun: 6,
+    defrost: 7,
+    fault: 8,
+    dripping: 9,
+    dt_monitoring: 10,
+    defrost_preheating: 11,
+    defrost_1: 12,
   }
 
-  enum Values_status_5 {
-    Aus: 0,
-    Automatik: 1,
-    Handbetrieb_Heizen: 2,
-    Handbetrieb_Kuehlen: 3,
-    Waermequellenpumpe: 6,
+  enum Values_EhpOperatingMode {
+    off: 0,
+    auto: 1,
+    manual_heating: 4,
+    source_pump: 6,
   }
 
-  enum Values_status_6 {
-    nicht_aktiv: 0,
-    Sole_oder_Wasser_WP: 1,
-    Sole_oder_Wasser_WP_Hochtemperatur: 2,
-    Sole_oder_Wasser_WP_Tandem: 3,
-    Sole_oder_Wasser_WP_Tandem_mit_modulierender_zweiter_Stufe: 4,
-    Sole_oder_Wasser_WP_Reversible: 5,
-    Sole_oder_Wasser_WP_Reversible_Tandem: 6,
-    Sole_oder_Wasser_WP_Reversible_Tandem_mit_modulierender_zweiter_Stufe: 7,
-    Luft_WP: 8,
-    Luft_WP_Hochtemperatur: 9,
-    Luft_WP_Tandem: 10,
-    Luft_WP_Tandem_mit_modulierender_zweiter_Stufe: 11,
-    Luft_WP_Reversible: 12,
-    Luft_WP_Reversible_Tandem: 13,
-    Luft_WP_Reversible_Tandem_mit_modulierender_zweiter_Stufe: 14,
+  enum Values_EhpType {
+    none: 0,
+    controllable_without_protection: 1,
+    heat_pump_without_cooling: 5,
+    heat_pump_with_cooling: 6,
+    heat_pump_free_cooling: 9,
   }
 
-  enum Values_status_7 {
-    kein: 0,
-    WE1: 11,
-    WE2: 12,
-    WE3: 13,
-    WE4: 14,
-    WE5: 15,
-    WE6: 22,
-    WE7: 23,
-    WE8: 24,
+  enum Values_EhpApplicationType {
+    inactive: 0,
+    brine_water: 1,
+    brine_water_high_temp: 2,
+    brine_water_tandem: 3,
+    brine_water_tandem_modulating: 4,
+    brine_water_reversible: 5,
+    brine_water_reversible_tandem: 6,
+    brine_water_reversible_tandem_modulating: 7,
+    air: 8,
+    air_high_temp: 9,
+    air_tandem: 10,
+    air_tandem_modulating: 11,
+    air_reversible: 12,
+    air_reversible_tandem: 13,
+    air_reversible_tandem_modulating: 14,
   }
 
-  enum Values_status_8 {
-    kein_Waermeerzeuger_aktiv: 0,
-    Steuerbarer_Waermeerzeuger_ohne_Schutzfunktion: 1,
+  enum Values_EhpEbusAddress {
+    none: 0,
+    hg1: 11,
+    hg2: 12,
+    hg3: 13,
+    hg4: 14,
+    hg5: 15,
+    hg6: 22,
+    hg7: 23,
+    hg8: 24,
   }
 
-  enum Values_status_9 {
-    Frei: 0,
-    Gesperrt: 1,
-    TA_BiP: 2,
-    TA_BiP_1: 3,
+  enum Values_EhpConditionalEnable {
+    enabled: 0,
+    locked: 1,
+    bivalence_point: 2,
+    bivalence_point_1: 3,
   }
 
-  enum Values_status_10 {
-    nicht_gesperrt: 0,
-    gesperrt: 1,
+  enum Values_EhpExternalLock {
+    inverted: -1,
+    unlocked: 0,
+    locked: 1,
   }
 
-  enum Values_status_11 {
-    Aus: 0,
-    Automatik: 1,
-    Handbetrieb_Heizen: 2,
-    Handbetrieb_Kuehlen: 3,
-    Waermequellenpumpe: 6,
+  enum Values_EhpOperatingModePump {
+    on_with_demand: 0,
+    on_with_heat_generator: 1,
+    off: 2,
+    on_with_hc_pump_1: 3,
+    on_with_hg_pump_1_2: 4,
+    on_with_hg_pump_1_2_and_hc_pump_1: 5,
   }
 
-  enum Values_status_12 {
-    Ein_mit_Anforderung: 0,
-    Ein_mit_Waermeerzeuger: 1,
+  enum Values_HwcOperatingState {
+    off: 0,
+    normal_charging: 1,
+    comfort_charging: 2,
+    forced_throttling: 3,
+    forced_charging: 4,
+    fault: 5,
   }
 
-  enum Values_status_13 {
-    nicht_aktiv: 0,
-    Sole_oder_Wasser_WP: 1,
-    Sole_oder_Wasser_WP_Hochtemperatur: 2,
-    Sole_oder_Wasser_WP_Tandem: 3,
-    Sole_oder_Wasser_WP_Tandem_mit_modulierender_zweiter_Stufe: 4,
-    Sole_oder_Wasser_WP_Reversible: 5,
-    Sole_oder_Wasser_WP_Reversible_Tandem: 6,
-    Sole_oder_Wasser_WP_Reversible_Tandem_mit_modulierender_zweiter_Stufe: 7,
-    Luft_WP: 8,
-    Luft_WP_Hochtemperatur: 9,
-    Luft_WP_Tandem: 10,
-    Luft_WP_Tandem_mit_modulierender_zweiter_Stufe: 11,
-    Luft_WP_Reversible: 12,
-    Luft_WP_Reversible_Tandem: 13,
-    Luft_WP_Reversible_Tandem_mit_modulierender_zweiter_Stufe: 14,
+  enum Values_HwcOperatingMode {
+    no_charging: 0,
+    auto: 1,
+    normal_temp: 2,
   }
 
-  enum Values_temp {
-    Abgeschaltet: 0,
-    Normal_Ladebetrieb: 1,
-    Komfort_Ladebetrieb: 2,
-    Zwangsdrosselung: 3,
-    Zwangsladung: 4,
-    Stoerung: 5,
+  enum Values_HwcApplicationType {
+    inactive: 0,
+    charging_pump: 1,
+    diverter_valve: 2,
+    charging_pump_circulation: 3,
+    diverter_valve_circulation: 4,
   }
 
-  enum Values_status_14 {
-    keine_Ladung: 0,
-    Automatik: 1,
-    Normaltemperatur: 2,
-    Gemae_Fuehlerkreis: 5,
+  enum Values_HwcModeChargingPumpOverrun {
+    time_based: 0,
+    temp_based: 1,
+    heat_generator_based: 2,
   }
 
-  enum Values_status_15 {
-    nicht_aktiv: 0,
-    mit_Ladepumpe: 1,
-    mit_Umlenkventil: 2,
-    mit_Ladepumpe_und_Zirkulationspumpe: 3,
-    mit_Umlenkventil_und_Zirkulationspumpe: 4,
+  enum Values_HwcCirculationPumpOperatingMode {
+    inactive: 0,
+    time_program: 1,
   }
 
-  enum Values_status_16 {
-    Zeitabhaengig: 0,
-    Temperaturabhaengig: 1,
-    Waermeerzeugerabhaengig: 2,
+  enum Values_HwcPump {
+    inactive: 0,
+    hc_pump_active: 1,
   }
 
-  enum Values_status_17 {
-    inaktiv: 0,
-    nach_Zeitprogramm: 1,
+  /** 2 does not exist, 7 is shown without description on the display */
+  enum Values_HwcModeCharging {
+    off: 0,
+    standard: 1,
+    hw_setpoint: 3,
+    thermostat: 4,
+    local_charging: 5,
+    reheating: 6,
   }
 
-  enum Values_status_18 {
-    inaktiv: 0,
-    Heizkreispumpe_aktiv: 1,
+  enum Values_ForcedEnergyNumber {
+    none: 0,
+    negative: 1,
+    positive: 2,
+    both: 3,
   }
 
-  enum Values_status_19 {
-    Aus: 0,
-    Standard: 1,
-    WW_Sollwert: 3,
-    Thermostat: 4,
-    Ladung_lokal: 5,
-    Nachheizung: 6,
+  enum Values_HcOperatingState {
+    off: 0,
+    normal_heating: 1,
+    reduced_heating: 3,
+    frost_protection: 4,
+    forced_consumption: 5,
+    forced_throttling: 6,
+    holiday: 7,
+    party: 8,
+    normal_cooling: 9,
+    reduced_cooling: 11,
+    fault: 12,
+    manual: 13,
+    protective_cooling: 14,
+    party_cooling: 15,
+    drying_heat_up: 16,
+    drying_hold: 17,
+    drying_cool_down: 18,
+    drying_end: 19,
   }
 
-  enum Values_status_20 {
-    kein: 0,
-    negativ: 1,
-    positiv: 2,
-    beide: 3,
+  enum Values_HcOperatingMode {
+    standby: 0,
+    auto_1: 1,
+    auto_2: 2,
+    auto_3: 3,
+    normal: 4,
+    reduced: 5,
+    standby_hw_enabled: 6,
+    manual_heating: 7,
   }
 
-  enum Values_status_21 {
-    keine_Ladung: 0,
-    Automatik: 1,
-    Normaltemperatur: 2,
-    Gemae_Fuehlerkreis: 5,
+  enum Values_HcApplicationType {
+    inactive: 0,
+    pump_circuit: 1,
+    pump_circuit_cooling: 2,
+    mixer_circuit: 3,
+    mixer_circuit_cooling: 4,
   }
 
-  enum Values_status_22 {
-    nicht_aktiv: 0,
-    mit_Ladepumpe: 1,
-    mit_Umlenkventil: 2,
-    mit_Ladepumpe_und_Zirkulationspumpe: 3,
-    mit_Umlenkventil_und_Zirkulationspumpe: 4,
+  enum Values_HcType {
+    mixer_3_point: 0,
+    mixer_2_point: 1,
+    pump_circuit: 2,
+    none: 3,
   }
 
-  enum Values_status_23 {
-    Abgeschaltet: 0,
-    Normal_Heizbetrieb: 1,
-    Spar_Heizbetrieb: 3,
-    Frostschutzbetrieb: 4,
-    Zwangsabnahme: 5,
-    Zwangsdrosselung: 6,
-    Ferienbetrieb: 7,
-    Partybetrieb: 8,
-    Normal_Kuehlbetrieb: 9,
-    Spar_Kuehlbetrieb: 11,
-    Stoerung: 12,
-    Handbetrieb: 13,
-    Schutz_Kuehlbetrieb: 14,
-    Partybetrieb_Kuehlen: 15,
-    Austrocknung_Aufheizphase: 16,
-    Austrocknung_Stationaerphase: 17,
-    Austrocknung_Abkuehlphase: 18,
-    Austrocknung_Endphase: 19,
+  enum Values_HmOperatingState {
+    off: 0,
+    heating: 1,
+    cooling: 2,
+    fault: 16,
   }
 
-  enum Values_status_24 {
-    Abgeschaltet: 0,
-    Normal_Heizbetrieb: 1,
-    Spar_Heizbetrieb: 3,
-    Frostschutzbetrieb: 4,
-    Zwangsabnahme: 5,
-    Zwangsdrosselung: 6,
-    Ferienbetrieb: 7,
-    Partybetrieb: 8,
-    Normal_Kuehlbetrieb: 9,
-    Spar_Kuehlbetrieb: 11,
-    Stoerung: 12,
-    Handbetrieb: 13,
-    Schutz_Kuehlbetrieb: 14,
-    Partybetrieb_Kuehlen: 15,
-    Austrocknung_Aufheizphase: 16,
-    Austrocknung_Stationaerphase: 17,
-    Austrocknung_Abkuehlphase: 18,
-    Austrocknung_Endphase: 19,
+  enum Values_HmOperatingMode {
+    off: 0,
+    auto: 1,
+    manual: 2,
+    manual_heating: 4,
+    manual_cooling: 5,
   }
 
-  enum Values_status_25 {
-    Automatikbetrieb_1: 1,
-    Automatikbetrieb_2: 2,
-    Automatikbetrieb_3: 3,
-    Normalbetrieb: 4,
-    Sparbetrieb: 5,
-    Standbybetrieb_WW_frei: 6,
-    Handbetrieb_Heizen: 7,
+  enum Values_HmApplicationType {
+    none: 0,
+    buffer: 1,
+    buffer_hw: 2,
+    reversible_buffer: 3,
+    buffer_hw_cooling_buffer: 4,
   }
 
-  enum Values_status_26 {
-    nicht_aktiv1: 0,
-    Pumpenkreis_mit_Kuehlung: 2,
-    Mischerkreis_ohne_Kuehlung: 3,
-    Mischerkreis_mit_Kuehlung: 4,
+  enum Values_HmBuffer {
+    none: 0,
+    heating_buffer: 1,
+    combi_buffer: 2,
   }
 
-  enum Values_status_27 {
-    Automatikbetrieb_1: 1,
-    Automatikbetrieb_2: 2,
-    Automatikbetrieb_3: 3,
-    Normalbetrieb: 4,
-    Sparbetrieb: 5,
-    Standbybetrieb_WW_frei: 6,
-    Handbetrieb_Heizen: 7,
+  enum Values_HmSequenceChangeTime {
+    none: 0,
+    after_1_week: 1,
+    after_2_weeks: 2,
+    after_3_weeks: 3,
+    after_4_weeks: 4,
+    after_5_weeks: 5,
+    after_6_weeks: 6,
+    after_7_weeks: 7,
+    other: 8,
   }
 
-  enum Values_status_28 {
-    _3_Punkt_Mischer: 0,
-    _2_Punkt_Mischer: 1,
-    Pumpkreis: 2,
-    kein_Heizkreis: 3,
+  enum Values_ZhOperatingMode {
+    off: 0,
+    auto: 1,
+    manual_heating: 4,
   }
 
-  enum Values_status_29 {
-    kein: 0,
-    negativ: 1,
-    positiv: 2,
-    beide: 3,
+  enum Values_ZhOperatingState {
+    off: 0,
+    heating: 1,
+    heating_prerun: 2,
+    externally_locked: 3,
+    cooling: 4,
+    cooling_prerun: 5,
+    defrost_prerun: 6,
+    defrost: 7,
+    fault: 8,
+    dripping: 9,
+    dt_monitoring: 10,
+    defrost_preheating: 11,
+    defrost_1: 12,
+    bivalence_shutdown: 26,
   }
 
-  enum Values_status_30 {
-    nicht_aktiv1: 0,
-    Pumpenkreis_mit_Kuehlung: 2,
-    Mischerkreis_ohne_Kuehlung: 3,
-    Mischerkreis_mit_Kuehlung: 4,
-  }
-
-  enum Values_status_31 {
-    Abgeschaltet: 0,
-    Heizen: 1,
-    Kuehlen: 2,
-    Stoerung: 16,
-  }
-
-  enum Values_status_32 {
-    Abgeschaltet: 0,
-    Heizen: 1,
-    Kuehlen: 2,
-    Stoerung: 16,
-  }
-
-  enum Values_status_33 {
-    Automatik: 1,
-    Handbetrieb_Heizen: 4,
-    Handbetrieb_Kuehlen: 5,
-  }
-
-  enum Values_status_34 {
-    kein_Pufferspeicher: 0,
-    Puffer_ohne_WW: 1,
-    Puffer_mit_WW: 2,
-    Reversibler_Puffer: 3,
-    Puffer_mit_WW_Kuehlpuffer: 4,
-  }
-
-  enum Values_status_35 {
-    kein_Puffer: 0,
-    Heizungspuffer: 1,
-    Kombipuffer: 2,
-  }
-
-  enum Values_status_36 {
-    Automatik: 1,
-    Handbetrieb_Heizen: 4,
-    Handbetrieb_Kuehlen: 5,
-  }
-
-  enum Values_status_37 {
-    kein_Wechsel: 0,
-    Nach_1_Woche: 1,
-    Nach_2_Wochen: 2,
-    Nach_3_Wochen: 3,
-    Nach_4_Wochen: 4,
-    Nach_5_Wochen: 5,
-    Nach_6_Wochen: 6,
-    Nach_7_Wochen: 7,
-    sonstiger_Sequenzwechsel: 8,
-  }
-
-  enum Values_status_38 {
-    kein_Pufferspeicher: 0,
-    Puffer_ohne_WW: 1,
-    Puffer_mit_WW: 2,
-    Reversibler_Puffer: 3,
-    Puffer_mit_WW_Kuehlpuffer: 4,
-  }
   namespace Globals {
     /** default *r */
     @zz(0x15)
-    @base(0x6, 0x21)
+    @base(0x06, 0x21)
     model r {}
-
-    /** Ebene Einsteller 04-043 */
-    @inherit(r)
-    @ext(0x4, 0xab, 0, 0x4a)
-    model Parameter_level {
-      parameters: parameter1;
-
-      /** Abfrage des aktuellen Zugangslevels für die Einsteller */
-      @values(Values_status)
-      status: status;
-    }
 
     /** default *w */
     @write
     @zz(0x10)
-    @base(0x6, 0x23)
+    @base(0x06, 0x23)
     model w {}
 
-    /** Globales Passwort setzen 256 04-042 */
+    /** Access level 04-043 */
+    @inherit(r)
+    @ext(0x04, 0xab, 0x00, 0x4a)
+    model GlobalAccessLevel {
+      ...limits<SIN>;
+
+      /** Current access level for the settings */
+      @values(Values_GlobalAccessLevel)
+      value: status;
+    }
+
+    /** Set global password (256) 04-042 */
     @inherit(w)
-    @ext(0x4, 0xaa, 0, 0x40)
-    model Global_passwort {
+    @ext(0x04, 0xaa, 0x00, 0x40)
+    model GlobalPasswordWrite {
       /** 256 */
-      password: UIN;
-    }
-  }
-  namespace Wp_ping {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21)
-    model r {}
-
-    /** Vorlauftemperatur Wärmeerzeuger 00-007 */
-    @inherit(r)
-    @ext(0, 0x87, 0, 0x42)
-    model Vl_temp_ist {
-      parameters: parameter_temp10;
-
-      /** Wärmeerzeuger Vorlauftemperatur */
-      temp: temp10;
-    }
-
-    /** Rücklauftemperatur Wärmeerzeuger 00-008 */
-    @inherit(r)
-    @ext(0, 0x88, 0, 0x42)
-    model Rl_temp_ist {
-      parameters: parameter_temp10;
-
-      /** Wärmeerzeuger Rücklauftemperatur */
-      temp: temp10;
-    }
-
-    /** Wärmequelle Austrittstemperatur 00-070 */
-    @inherit(r)
-    @ext(0, 0xc6, 0, 0x42)
-    model Wq_temp_out {
-      parameters: parameter_temp10;
-
-      /** Wärmequellen Austrittstemperatur vom Verdampfer */
-      temp: temp10;
-    }
-
-    /** Wärmequelle Eintrittstemperatur 00-071 */
-    @inherit(r)
-    @ext(0, 0xc7, 0, 0x42)
-    model Wq_temp_in {
-      parameters: parameter_temp10;
-
-      /** Wärmequellen Eintrittstemperatur zum Verdampfer */
-      temp: temp10;
-    }
-
-    /** Status 02-053 */
-    @inherit(r)
-    @ext(0x2, 0xb5, 0, 0x42)
-    model Status {
-      parameters: parameter1;
-
-      /** WP Status */
-      @values(Values_status_1)
-      status: status;
-    }
-
-    /** Betriebswahl Wärmeerzeuger 09-075 */
-    @inherit(r)
-    @ext(0x9, 0xcb, 0, 0x42)
-    model Betriebswahl {
-      parameters: parameter1;
-
-      /** Betriebswahl Wärmeerzeuger */
-      @values(Values_status_2)
-      status: status;
-    }
-
-    /** Uhrzeit 02-072 */
-    @inherit(r)
-    @ext(0x2, 0xc8, 0, 0x42)
-    model Time {
-      parameters: parameter_time;
-
-      /** Uhrzeit */
-      time: MIN;
-    }
-
-    /** Aussentemperatur 00-000 */
-    @inherit(r)
-    @ext(0, 0x80, 0, 0x42)
-    model At {
-      parameters: parameter_temp10;
-
-      /** Aussentemperatur */
-      temp: temp10;
-    }
-
-    /** Wochentag 02-073 */
-    @inherit(r)
-    @ext(0x2, 0xc9, 0, 0x42)
-    model Wd {
-      parameters: parameter_wd;
-
-      /** Wochentag */
-      day: BDY;
-    }
-  }
-  namespace Wp_stat {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x7d)
-    model r {}
-
-    /** Vorlauftemperatur Wärmeerzeuger 00-007 */
-    @inherit(r)
-    @ext(0x80, 0, 0x2)
-    model Vl_temp_ist {
-      parameters: parameter_temp10;
-
-      /** Wärmeerzeuger Vorlauftemperatur */
-      temp: temp10;
-    }
-
-    /** Vorlauftemperatur Sollwert Anforderung Wärmeerzeuger 01-007 */
-    @inherit(r)
-    @ext(0x81, 0, 0x2)
-    model Vl_temp_soll {
-      parameters: parameter_temp10;
-
-      /** Berechneter Sollwert für die Wärmeerzeuger Vorlauftemperatur */
-      temp: temp10;
-    }
-
-    /** Rücklauftemperatur Wärmeerzeuger 00-008 */
-    @inherit(r)
-    @ext(0x82, 0, 0x2)
-    model Rl_temp_ist {
-      parameters: parameter_temp10;
-
-      /** Wärmeerzeuger Rücklauftemperatur */
-      temp: temp10;
-    }
-
-    /** Wärmequelle Austrittstemperatur 00-070 */
-    @inherit(r)
-    @ext(0x83, 0, 0x2)
-    model Wq_temp_out {
-      parameters: parameter_temp10;
-
-      /** Wärmequellen Austrittstemperatur vom Verdampfer */
-      temp: temp10;
-    }
-
-    /** Wärmequelle Eintrittstemperatur 00-071 */
-    @inherit(r)
-    @ext(0x84, 0, 0x2)
-    model Wq_temp_in {
-      parameters: parameter_temp10;
-
-      /** Wärmequellen Eintrittstemperatur zum Verdampfer */
-      temp: temp10;
-    }
-
-    /** Heissgastemperatur 00-072 */
-    @inherit(r)
-    @ext(0x85, 0, 0x2)
-    model Temp_hg {
-      parameters: parameter_temp10;
-
-      /** Heissgastemperatur im Kältekreis */
-      temp: temp10;
-    }
-
-    /** Status 02-053 */
-    @inherit(r)
-    @ext(0x86, 0, 0x2)
-    model Status {
-      parameters: parameter1;
-
-      /** WP Status */
-      @values(Values_status_3)
-      status: status;
-    }
-
-    /** Schaltzyklen 02-080 */
-    @inherit(r)
-    @ext(0x87, 0, 0x2)
-    model Sz_1 {
-      parameters: parameter2;
-
-      /** Einschaltzyklen des Kompressors */
-      count: HCD;
-    }
-
-    /** Betriebsstunden 02-081 */
-    @inherit(r)
-    @ext(0x88, 0, 0x2)
-    model Bs_1 {
-      parameters: parameter2;
-
-      /** Betriebsstunden des Kompressors */
-      hours: hcd100;
-    }
-
-    /** Betriebsstunden 2. Stufe 02-082 */
-    @inherit(r)
-    @ext(0x89, 0, 0x2)
-    model Bs_2 {
-      parameters: parameter2;
-
-      /** Betriebsstunden des Kompressors 2te Stufe */
-      hours: hcd100;
-    }
-
-    /** Schaltzyklen 2. Stufe 02-083 */
-    @inherit(r)
-    @ext(0x8a, 0, 0x2)
-    model Sz_2 {
-      parameters: parameter2;
-
-      /** Einschaltzyklen des Kompressors 2te Stufe */
-      count: HCD;
-    }
-
-    /** Vorlauftemperatur separate WW Energiemessung 21-004 */
-    @inherit(r)
-    @ext(0x8b, 0, 0x2)
-    model Vl_temp_ww {
-      parameters: parameter_temp10;
-
-      /** Vorlauftemperatur für die separate Warmwasser Ladeenergiemessung */
-      temp: temp10;
-    }
-  }
-  namespace Wp_param1 {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x69)
-    model r {}
-  }
-  @condition(Globals.Parameter_level.status, "'User Level'")
-  namespace Wp_param1.userlevel {
-    /** Wärmeerzeuger Typ 09-007 */
-    @inherit(r)
-    @ext(0x80, 0, 0x2)
-    model Typ {
-      parameters: parameter1;
-
-      /** Wärmeerzeuger Typ */
-      @values(Values_status_4)
-      status: status;
-    }
-
-    /** Betriebswahl Wärmeerzeuger 09-075 */
-    @inherit(r)
-    @ext(0x81, 0, 0x2)
-    model Betriebswahl {
-      parameters: parameter1;
-
-      /** Betriebswahl Wärmeerzeuger */
-      @values(Values_status_5)
-      status: status;
-    }
-
-    /** Applikationstyp Wärmepumpe 15-006 */
-    @inherit(r)
-    @ext(0x82, 0, 0x2)
-    model Applikationstyp {
-      parameters: parameter1;
-
-      /** Damit kann ein vordefinierter Parametersatz für die Wärmepumpenfunktion geladen werden */
-      @values(Values_status_6)
-      status: status;
-    }
-  }
-  namespace Wp_param2 {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x69)
-    model r {}
-  }
-  @condition(Globals.Parameter_level.status, "'Expert Level'")
-  namespace Wp_param2.expertlevel {
-    /** eBUS Wärmeerzeuger Adresse 04-027 */
-    @inherit(r)
-    @ext(0x80, 0, 0x2)
-    model Ebus_adresse {
-      parameters: parameter1;
-
-      /** Mit diesem Einsteller kann eine Feuerungsautomat in die Wäremerzeugerfunktion eingebunden werden. */
-      @values(Values_status_7)
-      status: status;
-    }
-
-    /** Nachlaufzeit Wärmeerzeuger Pumpe 09-000 */
-    @inherit(r)
-    @ext(0x81, 0, 0x2)
-    model Nachlauf_pumpe {
-      parameters: parameter1;
-
-      /** Die Wärmeerzeugerpumpe lbiebt nach Abschalten der Wärmeerzeugeranforderung für die hier eingestellte Nachlaufzeit in Betrieb. */
-      @unit("min")
-      @divisor(10)
-      value: SIN;
-    }
-
-    /** Einschaltverzögerung Wärmeerzeuger 09-004 */
-    @inherit(r)
-    @ext(0x82, 0, 0x2)
-    model Einschaltverzoegerung {
-      parameters: parameter1;
-
-      /** Einschaltverzögerung des Wärmeerzeugers nach einer Wärmeanforderung. */
-      @unit("min")
-      @divisor(10)
-      value: SIN;
-    }
-
-    /** Wärmeerzeuger Typ 09-007 */
-    @inherit(r)
-    @ext(0x83, 0, 0x2)
-    model Typ {
-      parameters: parameter1;
-
-      /** Wärmeerzeuger Typ */
-      @values(Values_status_8)
-      status: status;
-    }
-
-    /** Bedingte Freigabe Wärmeerzeuger 09-011 */
-    @inherit(r)
-    @ext(0x84, 0, 0x2)
-    model Bedingte_freigabe {
-      parameters: parameter1;
-
-      /** Mit dieser Einstellung kann eine bedingte Freigabe für den Wärmeerzeuger eingestellt werden. */
-      @values(Values_status_9)
-      status: status;
-    }
-
-    /** Aussentemperatur Freigabe 09-012 */
-    @inherit(r)
-    @ext(0x85, 0, 0x2)
-    model Atemp_freigabe {
-      parameters: parameter_temp2;
-
-      /** Mit der Einstellung wird die Aussentemperatur bei der die bedingte Freigabe des Wärmeerzeugers erfolgt bestimmt. */
-      temp: temp2;
-    }
-
-    /** Solltemperatur Handbetrieb 09-020 */
-    @inherit(r)
-    @ext(0x86, 0, 0x2)
-    model Hand_temp_soll {
-      parameters: parameter1;
-
-      /** Sollwert für die Wärmeerzeuger Vorlauftemperatur im Handbetrieb. */
-      temp: temp10;
-    }
-
-    /** Abschaltdifferenz Wärmeerzeuger Regelung 09-021 */
-    @inherit(r)
-    @ext(0x87, 0, 0x2)
-    model Abschaltdifferenz {
-      parameters: parameter_temp10K;
-
-      /** Wird am WE Vorlauffühler die Temperatur TWVSoll+Einstellwert überschritten schaltet der WE aus. */
-      temp: temp10K;
-    }
-
-    /** Stillstandszeit minimal Wärmeerzeuger 09-023 */
-    @inherit(r)
-    @ext(0x88, 0, 0x2)
-    model Stillstand_min {
-      parameters: parameter1;
-
-      /** Mit dem Einsteller wird die minimale Stillstandszeit nach einer Abschaltung des Wärmeerzeugers eingestellt. */
-      @unit("min")
-      @divisor(10)
-      time: SIN;
-    }
-
-    /** Laufzeit minimal Wärmeerzeuger 09-031 */
-    @inherit(r)
-    @ext(0x89, 0, 0x2)
-    model Laufzeit_min {
-      parameters: parameter1;
-
-      /** Minimale Laufzeit für den Wärmeerzeuger nach dem Einschalten. */
-      @unit("min")
-      @divisor(10)
-      time: SIN;
-    }
-
-    /** Externe Wärmeerzeuger Sperre 09-074 */
-    @inherit(r)
-    @ext(0x8a, 0, 0x2)
-    model Externe_we_sperre {
-      parameters: parameter1;
-
-      /** todo 0xffff=Funktion invers is out of possible value range */
-      @values(Values_status_10)
-      status: status;
-    }
-
-    /** Betriebswahl Wärmeerzeuger 09-075 */
-    @inherit(r)
-    @ext(0x8b, 0, 0x2)
-    model Betriebswahl {
-      parameters: parameter1;
-
-      /** Betriebswahl Wärmeerzeuger */
-      @values(Values_status_11)
-      status: status;
-    }
-
-    /** Messwertanpassung WE Rücklauftemperatur 09-079 */
-    @inherit(r)
-    @ext(0x8c, 0, 0x2)
-    model Messwertanpassung_rl {
-      parameters: parameter_temp10K;
-
-      /** Mit der Einstellung kann der Messwert der Wärmeerzeuger Rücklauftemperatur angeglichen werden. */
-      temp: temp10K;
-    }
-
-    /** Betriebsart Wärmeerzeugerpumpe 09-099 */
-    @inherit(r)
-    @ext(0x8d, 0, 0x2)
-    model Betriebsart_pumpe {
-      parameters: parameter1;
-
-      /** Freigabe Wärmeerzeugerpumpe mit */
-      @values(Values_status_12)
-      status: status;
-    }
-
-    /** Maximaltemperatur Wärmeerzeuger Vorlauf 10-031 */
-    @inherit(r)
-    @ext(0x8e, 0, 0x2)
-    model We_vl_temp_max {
-      parameters: parameter_temp10;
-
-      /** Wird die maximale WE Temperatur überschritten wird der WE unbedingt abgeschaltet. */
-      temp: temp10;
-    }
-
-    /** Einschaltdifferenz Maximaltemperaturabschaltung 10-037 */
-    @inherit(r)
-    @ext(0x8f, 0, 0x2)
-    model Einschaltdiff_maxab {
-      parameters: parameter_temp10;
-
-      /** Bei einer TWVmax Abschaltung ist immer diese eingesteltte Hysterese für die Wiedereinschaltung wirksam. */
-      temp: temp10;
-    }
-
-    /** Applikationstyp Wärmepumpe 15-006 */
-    @inherit(r)
-    @ext(0x90, 0, 0x2)
-    model Applikationstyp {
-      parameters: parameter1;
-
-      /** Damit kann ein vordefinierter Parametersatz für die Wärmepumpenfunktion geladen werden */
-      @values(Values_status_13)
-      status: status;
-    }
-
-    /** Heissgas Maximaltemperatur 15-010 */
-    @inherit(r)
-    @ext(0x91, 0, 0x2)
-    model Heissgas_temp_max {
-      parameters: parameter_temp10;
-
-      /** Übersteigt die Heissgastemperatur den Einstellwert wird der Verdichter sofort abgeschaltet und eine Heissgasstörung ausgelöst. */
-      temp: temp10;
-    }
-
-    /** Minimaler Kondensator Durchfluss 15-011 */
-    @inherit(r)
-    @ext(0x92, 0, 0x2)
-    model Kondensator_fluss_min {
-      parameters: parameter1;
-
-      @divisor(10)
-      value: SIN;
-    }
-
-    /** Stillstandszeit Quellenpumpe bei Passivkühlbetrieb 15-020 */
-    @inherit(r)
-    @ext(0x93, 0, 0x2)
-    model Stillstand_quelle {
-      parameters: parameter1;
-
-      @unit("min")
-      time: UIN;
-    }
-
-    /** Nachlaufzeit Quellenpumpe 15-021 */
-    @inherit(r)
-    @ext(0x94, 0, 0x2)
-    model Nachlauf_quelle {
-      parameters: parameter1;
-
-      @unit("min")
-      @divisor(10)
-      time: UIN;
-    }
-
-    /** Frostschutztemperatur Wärmequelle Austritt 15-022 */
-    @inherit(r)
-    @ext(0x95, 0, 0x2)
-    model Frostschutz_wq_out {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Zykluszeit Taktbetrieb Wärmequellenpumpe 15-023 */
-    @inherit(r)
-    @ext(0x96, 0, 0x2)
-    model Zyklus_taktbetrieb_quelle {
-      parameters: parameter1;
-
-      @unit("min")
-      time: UIN;
-    }
-
-    /** Abschaltoffset Quellenfrostschutz 15-025 */
-    @inherit(r)
-    @ext(0x97, 0, 0x2)
-    model Offset_ab_quellenfs {
-      parameters: parameter1;
-
-      @unit("K")
-      @divisor(10)
-      temp: UIN;
-    }
-
-    /** Frostschutztemperatur Wärmequellen Eintritt 15-031 */
-    @inherit(r)
-    @ext(0x98, 0, 0x2)
-    model Frostschutz_wq_in {
-      parameters: parameter1;
-      temp: temp10;
-    }
-
-    /** Verzögerung Niederdruckstörung 15-046 */
-    @inherit(r)
-    @ext(0x9a, 0, 0x2)
-    model Verzoegerung_nd_stoerung1 {
-      parameters: parameter1;
-
-      @unit("min")
-      @divisor(2)
-      time: UIN;
-    }
-
-    /** Frosttemperaturschwelle Wärmeerzeugerpumpe 15-048 */
-    @inherit(r)
-    @ext(0x9b, 0, 0x2)
-    model Frostschwelle_pumpe {
-      parameters: parameter1;
-
-      @unit("°C")
-      @divisor(2)
-      temp: SIN;
-    }
-
-    /** Messwertanpassung Quellenaustrittstemperatur 15-060 */
-    @inherit(r)
-    @ext(0x9c, 0, 0x2)
-    model Messwertanpassung_wq_out {
-      parameters: parameter_temp10;
-
-      @unit("K")
-      @divisor(10)
-      temp: SIN;
-    }
-
-    /** Konfiguration Quellendruck Störung 15-070 */
-    @inherit(r)
-    @ext(0x9d, 0, 0x2)
-    model Konfig_wqdruck_stoerung {
-      parameters: parameter1;
-      status: SIN;
-    }
-
-    /** Konfiguration Motorschutz Quellenpumpe Störung 15-071 */
-    @inherit(r)
-    @ext(0x9e, 0, 0x2)
-    model Konfig_wqmotor_stoerung {
-      parameters: parameter1;
-      status: SIN;
-    }
-
-    /** Konfiguration Motorschutz Verdichter Störung 15-072 */
-    @inherit(r)
-    @ext(0x9f, 0, 0x2)
-    model Konfig_verdmotor_stoerung {
-      parameters: parameter1;
-      status: SIN;
-    }
-
-    /** Konfiguration Hochdruck Störung 15-075 */
-    @inherit(r)
-    @ext(0xa0, 0, 0x2)
-    model Konfig_hd_stoerung {
-      parameters: parameter1;
-      status: SIN;
-    }
-
-    /** Konfiguration Niederdruck Störung 15-076 */
-    @inherit(r)
-    @ext(0xa1, 0, 0x2)
-    model Konfig_nd_stoerung {
-      parameters: parameter1;
-      status: SIN;
-    }
-
-    /** Konfiguration Wärmequellen Frostschutz Störung 15-077 */
-    @inherit(r)
-    @ext(0xa2, 0, 0x2)
-    model Konfig_wq_frostschutz_stoerung {
-      parameters: parameter1;
-      status: UIN;
-    }
-
-    /** Konfiguration Kondensator Frostschutz Störung 15-079 */
-    @inherit(r)
-    @ext(0xa3, 0, 0x2)
-    model Konfig_kondens_frostschutz_stoerung {
-      parameters: parameter1;
-      status: UIN;
-    }
-
-    /** Konfiguration Heissgasabschaltung 15-083 */
-    @inherit(r)
-    @ext(0xa4, 0, 0x2)
-    model Konfig_heissgas_abschaltung {
-      parameters: parameter1;
-      status: UIN;
-    }
-
-    /** Konfiguration Kondensator Durchfluss Störung 15-085 */
-    @inherit(r)
-    @ext(0xa5, 0, 0x2)
-    model Konfig_kondens_durchfluss_stoerung {
-      parameters: parameter1;
-      status: UIN;
-    }
-
-    /** Frostschutztemperatur Passiv Kühlbetrieb 15-090 */
-    @inherit(r)
-    @ext(0xa6, 0, 0x2)
-    model Temp_frostschutz_passivkuehl {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Konfiguration Durchflusssensor 17-007 */
-    @inherit(r)
-    @ext(0xa7, 0, 0x2)
-    model Konfig_durchflusssensor {
-      parameters: parameter1;
-      status: status;
-    }
-
-    /** Durchfluss Heizbetrieb 17-008 */
-    @inherit(r)
-    @ext(0xa8, 0, 0x2)
-    model Durchfluss_heizbetrieb {
-      parameters: parameter1;
-
-      @unit("l/min")
-      @divisor(10)
       value: UIN;
     }
-
-    /** Durchfluss Warmwasser Ladung 17-009 */
-    @inherit(r)
-    @ext(0xa9, 0, 0x2)
-    model Durchfluss_ww {
-      parameters: parameter1;
-
-      @unit("l/min")
-      @divisor(10)
-      value: UIN;
-    }
-
-    /** Korrekturfaktor Leistung 17-012 */
-    @inherit(r)
-    @ext(0xaa, 0, 0x2)
-    model Korr_faktor_leistung {
-      parameters: parameter1;
-
-      @unit("%")
-      value: UIN;
-    }
-
-    /** Konfiguration Durchflusssensor Warmwasserbetrieb 17-014 */
-    @inherit(r)
-    @ext(0xab, 0, 0x2)
-    model Konfig_durchlusssensor_ww {
-      parameters: parameter1;
-      status: status;
-    }
-
-    /** Korrekturfaktor Leistung Warmwasserbetrieb 17-015 */
-    @inherit(r)
-    @ext(0xac, 0, 0x2)
-    model Korr_faktor_ww {
-      parameters: parameter1;
-
-      @unit("%")
-      value: UIN;
-    }
-
-    /** Durchfluss separate Warmwasser Ladung 17-016 */
-    @inherit(r)
-    @ext(0xad, 0, 0x2)
-    model Druchfluss_sep_ww {
-      parameters: parameter1;
-
-      @unit("l/min")
-      @divisor(10)
-      value: UIN;
-    }
-
-    /** WEP Leistungsanteil für COP Bestimmung 17-017 */
-    @inherit(r)
-    @ext(0xae, 0, 0x2)
-    model Wep_anteil_cop {
-      parameters: parameter1;
-
-      @unit("kW")
-      @divisor(100)
-      value: SIN;
-    }
-
-    /** WQP Leistungsanteil für COP Bestimmung 17-018 */
-    @inherit(r)
-    @ext(0xaf, 0, 0x2)
-    model Wqp_anteil_cop {
-      parameters: parameter1;
-
-      @unit("kW")
-      @divisor(100)
-      value: SIN;
-    }
   }
-  namespace Wp_relais1 {
+  /** Heat pump */
+  namespace Wp {
     /** default *r */
     @zz(0x15)
-    @base(0x6, 0x21, 0x7b)
-    model r {}
-  }
-  @condition(Globals.Parameter_level.status, "'User Level'")
-  namespace Wp_relais1.userlevel {
-    /** Verdichter 01-076 */
-    @inherit(r)
-    @ext(0x80, 0, 0x2)
-    model Verdichter {
-      parameters: parameter1;
-
-      /** Stellgröße für eine Warmwasser Zirkulationspumpe */
-      status: status;
-    }
-
-    /** Umlenkventil Passiv Kühlung 01-086 */
-    @inherit(r)
-    @ext(0x81, 0, 0x2)
-    model Umlenkventil_passivkuehl {
-      parameters: parameter1;
-
-      /** Stellgröße für eine Warmwasser Ladepumpe oder Umlenkventil */
-      status: status;
-    }
-  }
-  namespace Wp_relais2 {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x7b)
-    model r {}
-  }
-  @condition(Globals.Parameter_level.status, "'Expert Level'")
-  namespace Wp_relais2.expertlevel {
-    /** Pumpe Wärmeerzeuger 01-022 */
-    @inherit(r)
-    @ext(0x80, 0, 0x2)
-    model We_pumpe {
-      parameters: parameter1;
-
-      /** Stellgröße für eine Warmwasser-Zusatzheizung */
-      status: status;
-    }
-
-    /** Verdichter 01-076 */
-    @inherit(r)
-    @ext(0x81, 0, 0x2)
-    model Verdichter {
-      parameters: parameter1;
-
-      /** Stellgröße für eine Warmwasser Zirkulationspumpe */
-      status: status;
-    }
-
-    /** Pumpe Wärmequelle 01-077 */
-    @inherit(r)
-    @ext(0x82, 0, 0x2)
-    model Wq_pumpe {
-      parameters: parameter1;
-      status: status;
-    }
-
-    /** Umlenkventil Passiv Kühlung 01-086 */
-    @inherit(r)
-    @ext(0x83, 0, 0x2)
-    model Umlenkventil_passivkuehl {
-      parameters: parameter1;
-
-      /** Stellgröße für eine Warmwasser Ladepumpe oder Umlenkventil */
-      status: status;
-    }
-  }
-  namespace Ww_ping {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21)
-    model r {}
-
-    /** Warmwassertemperatur 00-004 */
-    @inherit(r)
-    @ext(0, 0x84, 0, 0x4e)
-    model Temp_ist {
-      parameters: parameter1;
-
-      /** Obere Warmwasserspeichertemperatur */
-      temp: temp10;
-    }
-  }
-  namespace Ww_timeprogramm {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x22, 0x5)
-    model r {}
-
-    /** Zeitprogramm Warmwasser Teil 1 */
-    @inherit(r)
-    @ext(0xbd, 0, 0x4e)
-    model Tp0_ww {
-      mode: tp_mode;
-    }
-
-    /** Zeitprogramm Warmwasser Teil 2 */
-    @inherit(r)
-    @ext(0xbd, 1, 0x4e)
-    model Tp1_ww {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Warmwasser Teil 3 */
-    @inherit(r)
-    @ext(0xbd, 0x2, 0x4e)
-    model Tp2_ww {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Warmwasser Teil 4 */
-    @inherit(r)
-    @ext(0xbd, 0x3, 0x4e)
-    model Tp3_ww {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Warmwasser Teil 5 */
-    @inherit(r)
-    @ext(0xbd, 0x4, 0x4e)
-    model Tp4_ww {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Warmwasser Teil 6 */
-    @inherit(r)
-    @ext(0xbd, 0x5, 0x4e)
-    model Tp5_ww {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Warmwasser Teil 7 */
-    @inherit(r)
-    @ext(0xbd, 0x6, 0x4e)
-    model Tp6_ww {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Warmwasser Teil 8 */
-    @inherit(r)
-    @ext(0xbd, 0x7, 0x4e)
-    model Tp7_ww {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Warmwasser Teil 9 */
-    @inherit(r)
-    @ext(0xbd, 0x8, 0x4e)
-    model Tp8_ww {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Warmwasser Teil 10 */
-    @inherit(r)
-    @ext(0xbd, 0x9, 0x4e)
-    model Tp9_ww {
-      schedule: tp_8h;
-    }
-
-    /** Zeitprogramm Zirkulation Teil 1 */
-    @inherit(r)
-    @ext(0xc0, 0, 0x4e)
-    model Tp0_zirk {
-      mode: tp_mode;
-    }
-
-    /** Zeitprogramm Zirkulation Teil 2 */
-    @inherit(r)
-    @ext(0xc0, 1, 0x4e)
-    model Tp1_zirk {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Zirkulation Teil 3 */
-    @inherit(r)
-    @ext(0xc0, 0x2, 0x4e)
-    model Tp2_zirk {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Zirkulation Teil 4 */
-    @inherit(r)
-    @ext(0xc0, 0x3, 0x4e)
-    model Tp3_zirk {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Zirkulation Teil 5 */
-    @inherit(r)
-    @ext(0xc0, 0x4, 0x4e)
-    model Tp4_zirk {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Zirkulation Teil 6 */
-    @inherit(r)
-    @ext(0xc0, 0x5, 0x4e)
-    model Tp5_zirk {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Zirkulation Teil 7 */
-    @inherit(r)
-    @ext(0xc0, 0x6, 0x4e)
-    model Tp6_zirk {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Zirkulation Teil 8 */
-    @inherit(r)
-    @ext(0xc0, 0x7, 0x4e)
-    model Tp7_zirk {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Zirkulation Teil 9 */
-    @inherit(r)
-    @ext(0xc0, 0x8, 0x4e)
-    model Tp8_zirk {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Zirkulation Teil 10 */
-    @inherit(r)
-    @ext(0xc0, 0x9, 0x4e)
-    model Tp9_zirk {
-      schedule: tp_8h;
-    }
-
-    /** Zeitprogramm Legionellen Teil 1 */
-    @inherit(r)
-    @ext(0xbe, 0, 0x4e)
-    model Tp0_legio {
-      mode: tp_mode;
-    }
-
-    /** Zeitprogramm Legionellen Teil 2 */
-    @inherit(r)
-    @ext(0xbe, 1, 0x4e)
-    model Tp1_legio {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Legionellen Teil 3 */
-    @inherit(r)
-    @ext(0xbe, 0x2, 0x4e)
-    model Tp2_legio {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Legionellen Teil 4 */
-    @inherit(r)
-    @ext(0xbe, 0x3, 0x4e)
-    model Tp3_legio {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Legionellen Teil 5 */
-    @inherit(r)
-    @ext(0xbe, 0x4, 0x4e)
-    model Tp4_legio {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Legionellen Teil 6 */
-    @inherit(r)
-    @ext(0xbe, 0x5, 0x4e)
-    model Tp5_legio {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Legionellen Teil 7 */
-    @inherit(r)
-    @ext(0xbe, 0x6, 0x4e)
-    model Tp6_legio {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Legionellen Teil 8 */
-    @inherit(r)
-    @ext(0xbe, 0x7, 0x4e)
-    model Tp7_legio {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Legionellen Teil 9 */
-    @inherit(r)
-    @ext(0xbe, 0x8, 0x4e)
-    model Tp8_legio {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Legionellen Teil 10 */
-    @inherit(r)
-    @ext(0xbe, 0x9, 0x4e)
-    model Tp9_legio {
-      schedule: tp_8h;
-    }
-
-    /** Zeitprogramm Warmwasser */
-    @inherit(r)
-    @ext(0xbd, 0, 0x4e)
-    @chain(
-      0,
-      #[0xbd, 1, 0x4e],
-      #[0xbd, 0x2, 0x4e],
-      #[0xbd, 0x3, 0x4e],
-      #[0xbd, 0x4, 0x4e],
-      #[0xbd, 0x5, 0x4e],
-      #[0xbd, 0x6, 0x4e],
-      #[0xbd, 0x7, 0x4e],
-      #[0xbd, 0x8, 0x4e],
-      #[0xbd, 0x9, 0x4e]
-    )
-    model Tp_ww {
-      all: tp_all;
-    }
-
-    /** Zeitprogramm Zirkulation */
-    @inherit(r)
-    @ext(0xc0, 0, 0x4e)
-    @chain(
-      0,
-      #[0xc0, 1, 0x4e],
-      #[0xc0, 0x2, 0x4e],
-      #[0xc0, 0x3, 0x4e],
-      #[0xc0, 0x4, 0x4e],
-      #[0xc0, 0x5, 0x4e],
-      #[0xc0, 0x6, 0x4e],
-      #[0xc0, 0x7, 0x4e],
-      #[0xc0, 0x8, 0x4e],
-      #[0xc0, 0x9, 0x4e]
-    )
-    model Tp_zirk {
-      all: tp_all;
-    }
-
-    /** Zeitprogramm Legionellen */
-    @inherit(r)
-    @ext(0xbe, 0, 0x4e)
-    @chain(
-      0,
-      #[0xbe, 1, 0x4e],
-      #[0xbe, 0x2, 0x4e],
-      #[0xbe, 0x3, 0x4e],
-      #[0xbe, 0x4, 0x4e],
-      #[0xbe, 0x5, 0x4e],
-      #[0xbe, 0x6, 0x4e],
-      #[0xbe, 0x7, 0x4e],
-      #[0xbe, 0x8, 0x4e],
-      #[0xbe, 0x9, 0x4e]
-    )
-    model Tp_legio {
-      all: tp_all;
-    }
-  }
-  namespace Ww_stat {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x79)
-    model r {}
-
-    /** Warmwassertemperatur 00-004 */
-    @inherit(r)
-    @ext(0x80, 0, 0xe)
-    model Temp_ist {
-      parameters: parameter_temp10;
-
-      /** Obere Warmwasserspeichertemperatur */
-      temp: temp10;
-    }
-
-    /** Warmwassertemperatur Sollwert 01-004 */
-    @inherit(r)
-    @ext(0x81, 0, 0xe)
-    model Temp_soll_calc {
-      parameters: parameter_temp10;
-
-      /** Berechneter Sollwert für die Warmwassertemperatur */
-      temp: temp10;
-    }
-
-    /** Status Warmwasserregelung 02-052 */
-    @inherit(r)
-    @ext(0x82, 0, 0xe)
-    model Status {
-      parameters: parameter1;
-
-      /** Zustand Warmwasserregelung */
-      @values(Values_temp)
-      temp: status;
-    }
-  }
-  namespace Ww_param1 {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x65)
-    model r {}
-  }
-  @condition(Globals.Parameter_level.status, "'User Level'")
-  namespace Ww_param1.userlevel {
-    /** Betriebswahl Warmwasser 05-050 */
-    @inherit(r)
-    @ext(0x80, 0, 0xe)
-    model Betriebswahl {
-      parameters: parameter1;
-
-      /** Betriebswahl Warmwasserfunktion */
-      @values(Values_status_14)
-      status: status;
-    }
-
-    /** Normal Warmwassertemperatur 05-051 */
-    @inherit(r)
-    @ext(0x81, 0, 0xe)
-    model Temp_soll {
-      parameters: parameter_temp10;
-
-      /** Mit dieser Einstellung wird der Warmwasser Sollwert eingestellt */
-      temp: temp10;
-    }
-
-    /** Applikationstyp Warmwasserbereitung 05-076 */
-    @inherit(r)
-    @ext(0x82, 0, 0xe)
-    model Applikationstyp {
-      parameters: parameter1;
-
-      /** Mit dieser Einstellung kann ein entsprechend definierter Applikationstyp vorgewählt werden */
-      @values(Values_status_15)
-      status: status;
-    }
-  }
-  namespace Ww_param2 {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x65)
+    @base(0x06, 0x21)
     model r {}
 
     /** default *w */
     @write
     @zz(0x10)
-    @base(0x6, 0x23, 0x65)
+    @base(0x06, 0x23)
     model w {}
+
+    /** Outside temperature 00-000 */
+    @inherit(r)
+    @ext(0x00, 0x80, 0x00, 0x42)
+    model EhpOutsideTemp {
+      ...limits<temp10>;
+
+      /** Outside temperature */
+      value: temp10;
+    }
+
+    /** Heat generator flow temperature 00-007 */
+    @inherit(r)
+    @ext(0x00, 0x87, 0x00, 0x42)
+    model EhpFlowTempActual {
+      ...limits<temp10>;
+
+      /** Heat generator flow temperature */
+      value: temp10;
+    }
+
+    /** Heat generator requested flow temperature setpoint 01-007 */
+    @inherit(r)
+    @ext(0x01, 0x87, 0x00, 0x42)
+    model EhpFlowTempSetpoint {
+      ...limits<temp10>;
+
+      /** Calculated setpoint for the heat generator flow temperature */
+      value: temp10;
+    }
+
+    /** Heat generator return temperature 00-008 */
+    @inherit(r)
+    @ext(0x00, 0x88, 0x00, 0x42)
+    model EhpReturnTempActual {
+      ...limits<temp10>;
+
+      /** Heat generator return temperature */
+      value: temp10;
+    }
+
+    /** Heat source outlet temperature 00-070 */
+    @inherit(r)
+    @ext(0x00, 0xc6, 0x00, 0x42)
+    model EhpSourceTempOutlet {
+      ...limits<temp10>;
+
+      /** Heat source outlet temperature from the evaporator */
+      value: temp10;
+    }
+
+    /** Heat source inlet temperature 00-071 */
+    @inherit(r)
+    @ext(0x00, 0xc7, 0x00, 0x42)
+    model EhpSourceTempInlet {
+      ...limits<temp10>;
+
+      /** Heat source inlet temperature to the evaporator */
+      value: temp10;
+    }
+
+    /** Hot gas temperature 00-072 */
+    @inherit(r)
+    @ext(0x00, 0xc8, 0x00, 0x42)
+    model EhpHotGasTemp {
+      ...limits<temp10>;
+
+      /** Hot gas temperature in the refrigerant circuit */
+      value: temp10;
+    }
+
+    /** State 02-053 */
+    @inherit(r)
+    @ext(0x02, 0xb5, 0x00, 0x42)
+    model EhpOperatingState {
+      ...limits<SIN>;
+
+      /** Heat pump state */
+      @values(Values_EhpOperatingState)
+      value: status;
+    }
+
+    /** Switching cycles 02-080 */
+    @inherit(r)
+    @ext(0x02, 0xd0, 0x00, 0x42)
+    model EhpSwitchingCycles1 {
+      ...limitsCounter;
+
+      /** Compressor switching cycles */
+      value: HCD;
+    }
+
+    /** Operating hours 02-081 */
+    @inherit(r)
+    @ext(0x02, 0xd1, 0x00, 0x42)
+    model EhpOperatingHours1 {
+      ...limitsCounter;
+
+      /** Compressor operating hours */
+      ...hours_minutes;
+    }
+
+    /** Operating hours 2nd stage 02-082 */
+    @inherit(r)
+    @ext(0x02, 0xd2, 0x00, 0x42)
+    model EhpOperatingHours2 {
+      ...limitsCounter;
+
+      /** Compressor operating hours 2nd stage */
+      ...hours_minutes;
+    }
+
+    /** Switching cycles 2nd stage 02-083 */
+    @inherit(r)
+    @ext(0x02, 0xd3, 0x00, 0x42)
+    model EhpSwitchingCycles2 {
+      ...limitsCounter;
+
+      /** Compressor switching cycles 2nd stage */
+      value: HCD;
+    }
+
+    /** Flow temperature separate hot water energy metering 21-004 */
+    @inherit(r)
+    @ext(0x15, 0x84, 0x00, 0x42)
+    model EhpHwChargingFlowTemp {
+      ...limits<temp10>;
+
+      /** Flow temperature for the separate hot water charging energy metering */
+      value: temp10;
+    }
+
+    /** Heat generator type 09-007 */
+    @inherit(r)
+    @ext(0x09, 0x87, 0x00, 0x42)
+    model EhpType {
+      ...limits<SIN>;
+
+      /** Heat generator type */
+      @values(Values_EhpType)
+      value: status;
+    }
+
+    /** Heat generator type 09-007 */
+    @inherit(w)
+    @ext(0x09, 0x87, 0x00, 0x42)
+    model EhpTypeWrite {
+      /** Heat generator type */
+      @values(Values_EhpType)
+      value: status;
+    }
+
+    /** Heat generator operating mode 09-075 */
+    @inherit(r)
+    @ext(0x09, 0xcb, 0x00, 0x42)
+    model EhpOperatingMode {
+      ...limits<SIN>;
+
+      /** Heat generator operating mode */
+      @values(Values_EhpOperatingMode)
+      value: status;
+    }
+
+    /** Heat generator operating mode 09-075 */
+    @inherit(w)
+    @ext(0x09, 0xcb, 0x00, 0x42)
+    model EhpOperatingModeWrite {
+      /** Heat generator operating mode */
+      @values(Values_EhpOperatingMode)
+      value: status;
+    }
+
+    /** Heat pump application type 15-006 */
+    @inherit(r)
+    @ext(0x0f, 0x86, 0x00, 0x42)
+    model EhpApplicationType {
+      ...limits<SIN>;
+
+      /** Loads a predefined parameter set for the heat pump function */
+      @values(Values_EhpApplicationType)
+      value: status;
+    }
+
+    /** Heat pump application type 15-006 */
+    @inherit(w)
+    @ext(0x0f, 0x86, 0x00, 0x42)
+    model EhpApplicationTypeWrite {
+      /** Loads a predefined parameter set for the heat pump function */
+      @values(Values_EhpApplicationType)
+      value: status;
+    }
+
+    /** Compressor 01-076 */
+    @inherit(r)
+    @ext(0x01, 0xcc, 0x00, 0x42)
+    model EhpCompressor {
+      ...limits<SIN>;
+
+      /** Output for the compressor */
+      @values(Values_EhpCompressor)
+      value: status;
+    }
+
+    /** Diverter valve passive cooling 01-086 */
+    @inherit(r)
+    @ext(0x01, 0xd6, 0x00, 0x42)
+    model EhpPassiveCoolingDiverterValve {
+      ...limits<SIN>;
+
+      /** Output for the passive cooling diverter valve */
+      @values(Values_OnOff)
+      value: status;
+    }
+
+    /** Evaporator temperature 00-074 */
+    @inherit(r)
+    @ext(0x00, 0xca, 0x00, 0x42)
+    model EhpEvaporatorTemp is readTemp10;
+
+    /** Successful defrost cycles 02-062 */
+    @inherit(r)
+    @ext(0x02, 0xbe, 0x00, 0x42)
+    model EhpDefrostCyclesSuccessful is readNumber;
+
+    /** Failed defrost cycles 02-063 */
+    @inherit(r)
+    @ext(0x02, 0xbf, 0x00, 0x42)
+    model EhpDefrostCyclesFailed is readNumber;
+
+    /** DT reference 1 02-064 */
+    @inherit(r)
+    @ext(0x02, 0xc0, 0x00, 0x42)
+    model EhpDtReference {
+      ...limits<temp10K>;
+      value: temp10K;
+    }
+
+    /** Flow rate energy metering 21-002 */
+    @inherit(r)
+    @ext(0x15, 0x82, 0x00, 0x42)
+    model EhpFlowRateEnergyMeter {
+      ...limits<SIN>;
+
+      @unit("l/min")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Current heating power 23-003 (energy metering, needs a flow meter) */
+    @inherit(r)
+    @ext(0x17, 0x83, 0x00, 0x42)
+    model EhpHeatingPower {
+      ...limits<SIN>;
+
+      @unit("kW")
+      @divisor(100)
+      value: UIN;
+    }
+
+    /** Heating energy kWh part (0-999.9) 23-001 */
+    @inherit(r)
+    @ext(0x17, 0x81, 0x00, 0x42)
+    model EhpHeatingEnergyKwh is readEnergyKwh10;
+
+    /** Heating energy MWh part 23-010 */
+    @inherit(r)
+    @ext(0x17, 0x8a, 0x00, 0x42)
+    model EhpHeatingEnergyMwh is readEnergyMwh;
+
+    /** Hot water energy kWh part 23-006 */
+    @inherit(r)
+    @ext(0x17, 0x86, 0x00, 0x42)
+    model EhpHwEnergyKwh is readEnergyKwh10;
+
+    /** Hot water energy MWh part 23-013 */
+    @inherit(r)
+    @ext(0x17, 0x8d, 0x00, 0x42)
+    model EhpHwEnergyMwh is readEnergyMwh;
+
+    /** Defrost energy kWh part 23-004 */
+    @inherit(r)
+    @ext(0x17, 0x84, 0x00, 0x42)
+    model EhpDefrostEnergyKwh is readEnergyKwh10;
+
+    /** Defrost energy MWh part 23-011 */
+    @inherit(r)
+    @ext(0x17, 0x8b, 0x00, 0x42)
+    model EhpDefrostEnergyMwh is readEnergyMwh;
   }
-  @condition(Globals.Parameter_level.status, "'Expert Level'")
-  namespace Ww_param2.expertlevel {
-    /** Ferien Zonenzuordnung 03-092 */
+  @condition(Globals.GlobalAccessLevel.value, "'expert'")
+  namespace Wp.expertlevel {
+    /** eBUS heat generator address 04-027 */
     @inherit(r)
-    @ext(0x80, 0, 0xe)
-    model Zone_ferien {
-      parameters: parameter1;
+    @ext(0x04, 0x9b, 0x00, 0x42)
+    model EhpEbusAddress {
+      ...limits<SIN>;
 
-      /** Nutzung des lokalen Ferienprogramms oder das eines bestehenden Heizkreises */
-      status: status;
+      /** Integrates a burner control unit into the heat generator function. */
+      @values(Values_EhpEbusAddress)
+      value: status;
     }
 
-    /** Timer Zonenzuordnung 03-093 */
-    @inherit(r)
-    @ext(0x81, 0, 0xe)
-    model Zone_timer {
-      parameters: parameter1;
-
-      /** Nutzung der lokalen Timerfunktionen oder die eines bestehenden Heizkreises */
-      status: status;
+    /** eBUS heat generator address 04-027 */
+    @inherit(w)
+    @ext(0x04, 0x9b, 0x00, 0x42)
+    model EhpEbusAddressWrite {
+      /** Integrates a burner control unit into the heat generator function. */
+      @values(Values_EhpEbusAddress)
+      value: status;
     }
 
-    /** Betriebswahl Zonenzuordnung 03-094 */
+    /** Heat generator pump overrun time 09-000 */
     @inherit(r)
-    @ext(0x82, 0, 0xe)
-    model Zone_betriebswahl {
-      parameters: parameter1;
+    @ext(0x09, 0x80, 0x00, 0x42)
+    model EhpOverrunTimePump {
+      ...limits<SIN>;
 
-      /** Nutzung der lokalen Betriebswahl oder die eines bestehenden Heizkreises */
-      status: status;
-    }
-
-    /** Zeitprogramm Zonenzuordnung 03-095 */
-    @inherit(r)
-    @ext(0x83, 0, 0xe)
-    model Zone_zeitprogramm {
-      parameters: parameter1;
-
-      /** Nutzung des lokalen Zeitprogramms oder das eines bestehenden Heizkreises */
-      status: status;
-    }
-
-    /** Einschaltdifferenz Warmwasserbereitung 05-000 */
-    @inherit(r)
-    @ext(0x84, 0, 0xe)
-    model Einschaltdifferenz {
-      parameters: parameter_temp10K;
-
-      /** Unterschreitet die Warmwassertemperatur ihren Sollwert um den hier eingestellten Wert wird eine Warmwasserladung gestartet */
-      @unit("K")
-      @divisor(10)
-      temp: SIN;
-    }
-
-    /** Überhöhung Ladesollwert 05-001 */
-    @inherit(r)
-    @ext(0x85, 0, 0xe)
-    model Ueberhoehung {
-      parameters: parameter_temp10K;
-
-      /** Mit diesem Einsteller kann eine Überhöhung für den Ladesollwert eingestellt werden */
-      @unit("K")
-      @divisor(10)
-      temp: SIN;
-    }
-
-    /** Warmwasser Ladevorrang 05-002 */
-    @inherit(r)
-    @ext(0x86, 0, 0xe)
-    model Ladevorrang {
-      parameters: parameter1;
-
-      /** Mit dieser Einstellung kann der Ladevorrang eingestellt werden */
-      @unit("h")
-      @divisor(10)
-      time: SIN;
-    }
-
-    /** Nachlaufzeit Warmwasserladepumpe 05-003 */
-    @inherit(r)
-    @ext(0x87, 0, 0xe)
-    model Nachlauf_ladepumpe {
-      parameters: parameter1;
-
-      /** Nach erfolgter Warmwasserladung läuft die Ladepumpe um die hier eingestellte Zeit nach */
+      /** After the heat generator demand ends, the heat generator pump keeps running for this overrun time. */
       @unit("min")
       @divisor(10)
-      time: SIN;
+      value: SIN;
     }
 
-    /** Legionellenschutztemperatur 05-004 */
-    @inherit(r)
-    @ext(0x88, 0, 0xe)
-    model Legio {
-      parameters: parameter_temp10;
-
-      /** Mit dem Einsteller wird die Legionellenschutz- bzw. die Komfort Warmwassertemperatur gewählt */
-      temp: temp10;
-    }
-
-    /** Modus Ladepumpennachlauf 05-005 */
-    @inherit(r)
-    @ext(0x89, 0, 0xe)
-    model Modus_ladepumpennachlauf {
-      parameters: parameter1;
-
-      /** Wahl des Modus für die Ladepumpensteuerung */
-      @values(Values_status_16)
-      status: status;
-    }
-
-    /** Zirkulationspumpe 05-006 */
-    @inherit(r)
-    @ext(0x8a, 0, 0xe)
-    model Zirkulationspumpe {
-      parameters: parameter1;
-
-      /** Mit der Einstellung kann die Zirkulationspumpenfunktion aktiviert werden */
-      @values(Values_status_17)
-      status: status;
-    }
-
-    /** Zirkulationspumpe 05-006 */
+    /** Heat generator pump overrun time 09-000 */
     @inherit(w)
-    @ext(0x8a, 0, 0xe)
-    model Setzirkulationspumpe {
-      zirkstatus: status;
-    }
-
-    /** Pumpenanforderung Warmwasserladung 05-007 */
-    @inherit(r)
-    @ext(0x8b, 0, 0xe)
-    model Pumpenanforderung {
-      parameters: parameter1;
-
-      /** Mit dem Einsteller kann die Heizkreispumpe für die Warmwasserladung aktiviert werden */
-      @values(Values_status_18)
-      status: status;
-    }
-
-    /** Freigabetemperatur Nachladung 05-010 */
-    @inherit(r)
-    @ext(0x8c, 0, 0xe)
-    model Temp_freigabe_nachladung {
-      parameters: parameter_temp10;
-
-      /** Ist die WW-Temperatur höher als die eingestelllte Nachladetemperatur wird die Ladeanforderung an die zentrale WE-Anlage abgeschaltet und eine WW-interne Ladung eingeschaltet */
-      temp: temp10;
-    }
-
-    /** Modus Warmwasserladung 05-011 */
-    @inherit(r)
-    @ext(0x8d, 0, 0xe)
-    model Modus_wwladung {
-      parameters: parameter1;
-
-      /** Einstellung Warmwassermodus */
-      @values(Values_status_19)
-      status: status;
-    }
-
-    /** Reduktion Warmwassersollwert im Störfall 05-013 */
-    @inherit(r)
-    @ext(0x8e, 0, 0xe)
-    model Reduktion_temp_error {
-      parameters: parameter1;
-
-      /** Bei einer Wärmeerzeugerstörung wird der Warmwassersollwert um den hier eingestellten Wert reduziert */
-      @unit("K")
-      @divisor(2)
-      temp: SIN;
-    }
-
-    /** Energiezwangzahl 05-039 */
-    @inherit(r)
-    @ext(0x8f, 0, 0xe)
-    model Energiezwangzahl {
-      parameters: parameter1;
-
-      /** Mit der Einstellung kann die Reaktion des Warmwasserkreises auf Energiezwang eingestellt werden */
-      @values(Values_status_20)
-      status: status;
-    }
-
-    /** Fehlerdauer Warmwasser Störung 05-040 */
-    @inherit(r)
-    @ext(0x90, 0, 0xe)
-    model Fehlerdauer {
-      parameters: parameter1;
-
-      /** Unterschreitet die Warmwassertemperatur den Sollwert länger als die hier eingestellte Zeit um mehr als 5K wird eine Störmeldung generiert. 0=keine Störmeldung */
-      @unit("h")
+    @ext(0x09, 0x80, 0x00, 0x42)
+    model EhpOverrunTimePumpWrite {
+      /** After the heat generator demand ends, the heat generator pump keeps running for this overrun time. */
+      @unit("min")
       @divisor(10)
-      hours: SIN;
+      value: SIN;
     }
 
-    /** Betriebswahl Warmwasser 05-050 */
+    /** Heat generator start delay 09-004 */
     @inherit(r)
-    @ext(0x91, 0, 0xe)
-    model Betriebswahl {
-      parameters: parameter1;
+    @ext(0x09, 0x84, 0x00, 0x42)
+    model EhpStartupDelay {
+      ...limits<SIN>;
 
-      /** Betriebswahl Warmwasserfunktion */
-      @values(Values_status_21)
-      status: status;
+      /** Start delay of the heat generator after a heat demand. */
+      @unit("min")
+      @divisor(10)
+      value: SIN;
     }
 
-    /** Normal Warmwassertemperatur 05-051 */
-    @inherit(r)
-    @ext(0x92, 0, 0xe)
-    model Temp_soll {
-      parameters: parameter_temp10;
-
-      /** Mit dieser Einstellung wird der Warmwasser Sollwert eingestellt */
-      temp: temp10;
-    }
-
-    /** Normal Warmwassertemperatur 05-051 */
+    /** Heat generator start delay 09-004 */
     @inherit(w)
-    @ext(0x92, 0, 0xe)
-    model Settemp_soll {
-      ww_temp: temp10;
+    @ext(0x09, 0x84, 0x00, 0x42)
+    model EhpStartupDelayWrite {
+      /** Start delay of the heat generator after a heat demand. */
+      @unit("min")
+      @divisor(10)
+      value: SIN;
     }
 
-    /** Maximale Warmwasser Sollwertbegrenzung 05-057 */
+    /** Conditional enable heat generator 09-011 */
     @inherit(r)
-    @ext(0x93, 0, 0xe)
-    model Temp_maxgrenze {
-      parameters: parameter1;
+    @ext(0x09, 0x8b, 0x00, 0x42)
+    model EhpConditionalEnable {
+      ...limits<SIN>;
 
-      /** Mit diesem Einsteller kann der Einstellbereich der Warmwasser Solltemperatur (05-051) begrenzt werden. */
-      @unit("°C")
-      temp: UIN;
+      /** Sets a conditional enable for the heat generator. */
+      @values(Values_EhpConditionalEnable)
+      value: status;
     }
 
-    /** Applikationstyp Warmwasserbereitung 05-076 */
-    @inherit(r)
-    @ext(0x94, 0, 0xe)
-    model Applikationstyp {
-      parameters: parameter1;
-
-      /** Mit dieser Einstellung kann ein entsprechend definierter Applikationstyp vorgewählt werden */
-      @values(Values_status_22)
-      status: status;
+    /** Conditional enable heat generator 09-011 */
+    @inherit(w)
+    @ext(0x09, 0x8b, 0x00, 0x42)
+    model EhpConditionalEnableWrite {
+      /** Sets a conditional enable for the heat generator. */
+      @values(Values_EhpConditionalEnable)
+      value: status;
     }
 
-    /** Maximale Warmwasser Ladedauer 05-081 (Prüfen!) */
+    /** Outside temperature enable 09-012 */
     @inherit(r)
-    @ext(0x95, 0, 0xe)
-    model Ladedauer_max {
-      parameters: parameter1;
+    @ext(0x09, 0x8c, 0x00, 0x42)
+    model EhpOutsideTempEnable {
+      ...limits1<temp2_sch>;
 
-      /** Wird die eingestellte Maximalladedauer überschritten wird der Ladevorgang unterbrochen und erst wieder gestartet wenn die Einschaltdifferenz (05-000) zur aktuellen Warmwassertemperatur überschritten wird. */
-      @unit("h")
-      @divisor(2)
-      hours: SIN;
+      /** Outside temperature at which the conditional enable of the heat generator takes place. */
+      value: temp2_sch;
+
+      @maxLength(1) ign: IGN;
     }
 
-    /** Maximale Nachladedauer bei Ladungsabbruch 05-082 (Prüfen!) */
-    @inherit(r)
-    @ext(0x96, 0, 0xe)
-    model Nachladedauer_max {
-      parameters: parameter1;
+    /** Outside temperature enable 09-012 */
+    @inherit(w)
+    @ext(0x09, 0x8c, 0x00, 0x42)
+    model EhpOutsideTempEnableWrite {
+      /** Outside temperature at which the conditional enable of the heat generator takes place. */
+      value: temp2_sch;
 
-      /** Wird bei Warmwassermode (05-011) 6 oder 7 die Nachladung aktiviert kann diese mit der maximalen Nachladezeit nach der hier eingestellten Zeit beendet werden. Bei Einstellung 0 wird die Nachladung gar nicht aktiviert. */
-      @unit("h")
-      @divisor(2)
-      hours: SIN;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Manual mode setpoint 09-020 */
+    @inherit(r)
+    @ext(0x09, 0x94, 0x00, 0x42)
+    model EhpManualModeTempSetpoint {
+      ...limits<SIN>;
+
+      /** Setpoint for the heat generator flow temperature in manual mode. */
+      value: temp10;
+    }
+
+    /** Manual mode setpoint 09-020 */
+    @inherit(w)
+    @ext(0x09, 0x94, 0x00, 0x42)
+    model EhpManualModeTempSetpointWrite {
+      /** Setpoint for the heat generator flow temperature in manual mode. */
+      value: temp10;
+    }
+
+    /** Heat generator control switch-off differential 09-021 */
+    @inherit(r)
+    @ext(0x09, 0x95, 0x00, 0x42)
+    model EhpShutdownDifferentialTemp {
+      ...limits<temp10K>;
+
+      /** The heat generator switches off when its flow sensor exceeds the flow setpoint plus this value. */
+      value: temp10K;
+    }
+
+    /** Heat generator control switch-off differential 09-021 */
+    @inherit(w)
+    @ext(0x09, 0x95, 0x00, 0x42)
+    model EhpShutdownDifferentialTempWrite {
+      /** The heat generator switches off when its flow sensor exceeds the flow setpoint plus this value. */
+      value: temp10K;
+    }
+
+    /** Heat generator minimum standstill time 09-023 */
+    @inherit(r)
+    @ext(0x09, 0x97, 0x00, 0x42)
+    model EhpStandstillTimeMin {
+      ...limits<SIN>;
+
+      /** Minimum standstill time after the heat generator was switched off. */
+      @unit("min")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Heat generator minimum standstill time 09-023 */
+    @inherit(w)
+    @ext(0x09, 0x97, 0x00, 0x42)
+    model EhpStandstillTimeMinWrite {
+      /** Minimum standstill time after the heat generator was switched off. */
+      @unit("min")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Heat generator minimum run time 09-031 */
+    @inherit(r)
+    @ext(0x09, 0x9f, 0x00, 0x42)
+    model EhpRuntimeMin {
+      ...limits<SIN>;
+
+      /** Minimum run time of the heat generator after switching on. */
+      @unit("min")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Heat generator minimum run time 09-031 */
+    @inherit(w)
+    @ext(0x09, 0x9f, 0x00, 0x42)
+    model EhpRuntimeMinWrite {
+      /** Minimum run time of the heat generator after switching on. */
+      @unit("min")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** External heat generator lock 09-074 */
+    @inherit(r)
+    @ext(0x09, 0xca, 0x00, 0x42)
+    model EhpExternalLock {
+      ...limits1<SCH>;
+
+      @values(Values_EhpExternalLock)
+      value: SCH;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** External heat generator lock 09-074 */
+    @inherit(w)
+    @ext(0x09, 0xca, 0x00, 0x42)
+    model EhpExternalLockWrite {
+      @values(Values_EhpExternalLock)
+      value: SCH;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Heat generator return temperature offset 09-079 */
+    @inherit(r)
+    @ext(0x09, 0xcf, 0x00, 0x42)
+    model EhpOffsetReturn {
+      ...limits1<temp10K_sch>;
+
+      /** Adjusts the measured heat generator return temperature. */
+      value: temp10K_sch;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Heat generator return temperature offset 09-079 */
+    @inherit(w)
+    @ext(0x09, 0xcf, 0x00, 0x42)
+    model EhpOffsetReturnWrite {
+      /** Adjusts the measured heat generator return temperature. */
+      value: temp10K_sch;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Heat generator pump operating mode 09-099 */
+    @inherit(r)
+    @ext(0x09, 0xe3, 0x00, 0x42)
+    model EhpOperatingModePump {
+      ...limits<SIN>;
+
+      /** Heat generator pump enabled with */
+      @values(Values_EhpOperatingModePump)
+      value: status;
+    }
+
+    /** Heat generator pump operating mode 09-099 */
+    @inherit(w)
+    @ext(0x09, 0xe3, 0x00, 0x42)
+    model EhpOperatingModePumpWrite {
+      /** Heat generator pump enabled with */
+      @values(Values_EhpOperatingModePump)
+      value: status;
+    }
+
+    /** Heat generator maximum flow temperature 10-031 */
+    @inherit(r)
+    @ext(0x0a, 0x9f, 0x00, 0x42)
+    model EhpFlowTempMax {
+      ...limits<temp10>;
+
+      /** The heat generator is switched off unconditionally when its maximum temperature is exceeded. */
+      value: temp10;
+    }
+
+    /** Heat generator maximum flow temperature 10-031 */
+    @inherit(w)
+    @ext(0x0a, 0x9f, 0x00, 0x42)
+    model EhpFlowTempMaxWrite {
+      /** The heat generator is switched off unconditionally when its maximum temperature is exceeded. */
+      value: temp10;
+    }
+
+    /** Switch-on differential after maximum temperature shutdown 10-037 */
+    @inherit(r)
+    @ext(0x0a, 0xa5, 0x00, 0x42)
+    model EhpStartupDifferentialTempMaxShutdown {
+      ...limits<temp10>;
+
+      /** Hysteresis for switching on again after a maximum flow temperature shutdown. */
+      value: temp10;
+    }
+
+    /** Switch-on differential after maximum temperature shutdown 10-037 */
+    @inherit(w)
+    @ext(0x0a, 0xa5, 0x00, 0x42)
+    model EhpStartupDifferentialTempMaxShutdownWrite {
+      /** Hysteresis for switching on again after a maximum flow temperature shutdown. */
+      value: temp10;
+    }
+
+    /** Hot gas maximum temperature 15-010 */
+    @inherit(r)
+    @ext(0x0f, 0x8a, 0x00, 0x42)
+    model EhpHotGasTempMax {
+      ...limits<temp10>;
+
+      /** When the hot gas temperature exceeds this value, the compressor is switched off immediately and a hot gas fault is raised. */
+      value: temp10;
+    }
+
+    /** Hot gas maximum temperature 15-010 */
+    @inherit(w)
+    @ext(0x0f, 0x8a, 0x00, 0x42)
+    model EhpHotGasTempMaxWrite {
+      /** When the hot gas temperature exceeds this value, the compressor is switched off immediately and a hot gas fault is raised. */
+      value: temp10;
+    }
+
+    /** Minimum condenser flow rate 15-011 */
+    @inherit(r)
+    @ext(0x0f, 0x8b, 0x00, 0x42)
+    model EhpCondenserFlowRateMin {
+      ...limits1<flow10_uch>;
+      value: flow10_uch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Minimum condenser flow rate 15-011 */
+    @inherit(w)
+    @ext(0x0f, 0x8b, 0x00, 0x42)
+    model EhpCondenserFlowRateMinWrite {
+      value: flow10_uch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Source pump standstill time in passive cooling 15-020 */
+    @inherit(r)
+    @ext(0x0f, 0x94, 0x00, 0x42)
+    model EhpStandstillTimeSourcePump is readMinutes;
+
+    /** Source pump standstill time in passive cooling 15-020 */
+    @inherit(w)
+    @ext(0x0f, 0x94, 0x00, 0x42)
+    model EhpStandstillTimeSourcePumpWrite {
+      @unit("min")
+      value: UIN;
+    }
+
+    /** Source pump overrun time 15-021 */
+    @inherit(r)
+    @ext(0x0f, 0x95, 0x00, 0x42)
+    model EhpOverrunTimeSourcePump {
+      ...limits<SIN>;
+
+      @unit("min")
+      @divisor(10)
+      value: UIN;
+    }
+
+    /** Source pump overrun time 15-021 */
+    @inherit(w)
+    @ext(0x0f, 0x95, 0x00, 0x42)
+    model EhpOverrunTimeSourcePumpWrite is writeMinutes10;
+
+    /** Heat source outlet frost protection temperature 15-022 */
+    @inherit(r)
+    @ext(0x0f, 0x96, 0x00, 0x42)
+    model EhpFrostProtectionTempSourceOutlet is readTemp10;
+
+    /** Heat source outlet frost protection temperature 15-022 */
+    @inherit(w)
+    @ext(0x0f, 0x96, 0x00, 0x42)
+    model EhpFrostProtectionTempSourceOutletWrite is writeTemp10;
+
+    /** Heat source pump cycle time 15-023 */
+    @inherit(r)
+    @ext(0x0f, 0x97, 0x00, 0x42)
+    model EhpSourcePumpCycleTime is readMinutes;
+
+    /** Heat source pump cycle time 15-023 */
+    @inherit(w)
+    @ext(0x0f, 0x97, 0x00, 0x42)
+    model EhpSourcePumpCycleTimeWrite {
+      @unit("min")
+      value: UIN;
+    }
+
+    /** Source frost protection switch-off offset 15-025 */
+    @inherit(r)
+    @ext(0x0f, 0x99, 0x00, 0x42)
+    model EhpSourceFrostProtectionShutdownOffset {
+      ...limits<SIN>;
+
+      @unit("K")
+      @divisor(10)
+      value: UIN;
+    }
+
+    /** Source frost protection switch-off offset 15-025 */
+    @inherit(w)
+    @ext(0x0f, 0x99, 0x00, 0x42)
+    model EhpSourceFrostProtectionShutdownOffsetWrite {
+      @unit("K")
+      @divisor(10)
+      value: UIN;
+    }
+
+    /** Heat source inlet frost protection temperature 15-031 */
+    @inherit(r)
+    @ext(0x0f, 0x9f, 0x00, 0x42)
+    model EhpFrostProtectionTempSourceInlet {
+      ...limits<SIN>;
+      value: temp10;
+    }
+
+    /** Heat source inlet frost protection temperature 15-031 */
+    @inherit(w)
+    @ext(0x0f, 0x9f, 0x00, 0x42)
+    model EhpFrostProtectionTempSourceInletWrite is writeTemp10;
+
+    /** Low pressure fault delay heating mode 15-037 */
+    @inherit(r)
+    @ext(0x0f, 0xa5, 0x00, 0x42)
+    model EhpLowPressureErrorDelayHeating {
+      ...limits1<mins2_uch>;
+      value: mins2_uch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Low pressure fault delay heating mode 15-037 */
+    @inherit(w)
+    @ext(0x0f, 0xa5, 0x00, 0x42)
+    model EhpLowPressureErrorDelayHeatingWrite {
+      value: mins2_uch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Low pressure fault delay 15-046 */
+    @inherit(r)
+    @ext(0x0f, 0xae, 0x00, 0x42)
+    model EhpLowPressureErrorDelay {
+      ...limits1<mins2_uch>;
+      value: mins2_uch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Low pressure fault delay 15-046 */
+    @inherit(w)
+    @ext(0x0f, 0xae, 0x00, 0x42)
+    model EhpLowPressureErrorDelayWrite {
+      value: mins2_uch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Heat generator pump frost threshold 15-048 */
+    @inherit(r)
+    @ext(0x0f, 0xb0, 0x00, 0x42)
+    model EhpFrostProtectionTempPump {
+      ...limits1<temp2_sch>;
+      value: temp2_sch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Heat generator pump frost threshold 15-048 */
+    @inherit(w)
+    @ext(0x0f, 0xb0, 0x00, 0x42)
+    model EhpFrostProtectionTempPumpWrite {
+      value: temp2_sch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Source outlet temperature offset 15-060 */
+    @inherit(r)
+    @ext(0x0f, 0xbc, 0x00, 0x42)
+    model EhpOffsetSourceOutlet {
+      ...limits<temp10>;
+
+      @unit("K")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Source outlet temperature offset 15-060 */
+    @inherit(w)
+    @ext(0x0f, 0xbc, 0x00, 0x42)
+    model EhpOffsetSourceOutletWrite is writeTemp10K;
+
+    /** Configuration source pressure fault 15-070 */
+    @inherit(r)
+    @ext(0x0f, 0xc6, 0x00, 0x42)
+    model EhpConfigurationSourcePressureError is readNumber1;
+
+    /** Configuration source pressure fault 15-070 */
+    @inherit(w)
+    @ext(0x0f, 0xc6, 0x00, 0x42)
+    model EhpConfigurationSourcePressureErrorWrite is writeNumber1;
+
+    /** Configuration source pump motor protection fault 15-071 */
+    @inherit(r)
+    @ext(0x0f, 0xc7, 0x00, 0x42)
+    model EhpConfigurationSourcePumpMotorError is readNumber1;
+
+    /** Configuration source pump motor protection fault 15-071 */
+    @inherit(w)
+    @ext(0x0f, 0xc7, 0x00, 0x42)
+    model EhpConfigurationSourcePumpMotorErrorWrite is writeNumber1;
+
+    /** Configuration compressor motor protection fault 15-072 */
+    @inherit(r)
+    @ext(0x0f, 0xc8, 0x00, 0x42)
+    model EhpConfigurationCompressorMotorError is readNumber1;
+
+    /** Configuration compressor motor protection fault 15-072 */
+    @inherit(w)
+    @ext(0x0f, 0xc8, 0x00, 0x42)
+    model EhpConfigurationCompressorMotorErrorWrite is writeNumber1;
+
+    /** Configuration high pressure fault 15-075 */
+    @inherit(r)
+    @ext(0x0f, 0xcb, 0x00, 0x42)
+    model EhpConfigurationHighPressureError is readNumber1;
+
+    /** Configuration high pressure fault 15-075 */
+    @inherit(w)
+    @ext(0x0f, 0xcb, 0x00, 0x42)
+    model EhpConfigurationHighPressureErrorWrite is writeNumber1;
+
+    /** Configuration low pressure fault 15-076 */
+    @inherit(r)
+    @ext(0x0f, 0xcc, 0x00, 0x42)
+    model EhpConfigurationLowPressureError is readNumber1;
+
+    /** Configuration low pressure fault 15-076 */
+    @inherit(w)
+    @ext(0x0f, 0xcc, 0x00, 0x42)
+    model EhpConfigurationLowPressureErrorWrite is writeNumber1;
+
+    /** Configuration heat source frost protection fault 15-077 */
+    @inherit(r)
+    @ext(0x0f, 0xcd, 0x00, 0x42)
+    model EhpConfigurationSourceFrostProtectionTempError is readNumber1;
+
+    /** Configuration heat source frost protection fault 15-077 */
+    @inherit(w)
+    @ext(0x0f, 0xcd, 0x00, 0x42)
+    model EhpConfigurationSourceFrostProtectionTempErrorWrite is writeNumber1;
+
+    /** Configuration condenser frost protection fault 15-079 */
+    @inherit(r)
+    @ext(0x0f, 0xcf, 0x00, 0x42)
+    model EhpConfigurationCondenserFrostProtectionTempError is readNumber1;
+
+    /** Configuration condenser frost protection fault 15-079 */
+    @inherit(w)
+    @ext(0x0f, 0xcf, 0x00, 0x42)
+    model EhpConfigurationCondenserFrostProtectionTempErrorWrite
+      is writeNumber1;
+
+    /** Configuration hot gas shutdown 15-083 */
+    @inherit(r)
+    @ext(0x0f, 0xd3, 0x00, 0x42)
+    model EhpHotGasShutdownConfiguration is readNumber1;
+
+    /** Configuration hot gas shutdown 15-083 */
+    @inherit(w)
+    @ext(0x0f, 0xd3, 0x00, 0x42)
+    model EhpHotGasShutdownConfigurationWrite is writeNumber1;
+
+    /** Configuration condenser flow rate fault 15-085 */
+    @inherit(r)
+    @ext(0x0f, 0xd5, 0x00, 0x42)
+    model EhpConfigurationCondenserFlowRateError is readNumber1;
+
+    /** Configuration condenser flow rate fault 15-085 */
+    @inherit(w)
+    @ext(0x0f, 0xd5, 0x00, 0x42)
+    model EhpConfigurationCondenserFlowRateErrorWrite is writeNumber1;
+
+    /** Passive cooling frost protection temperature 15-090 */
+    @inherit(r)
+    @ext(0x0f, 0xda, 0x00, 0x42)
+    model EhpPassiveCoolingFrostProtectionTemp is readTemp10;
+
+    /** Passive cooling frost protection temperature 15-090 */
+    @inherit(w)
+    @ext(0x0f, 0xda, 0x00, 0x42)
+    model EhpPassiveCoolingFrostProtectionTempWrite is writeTemp10;
+
+    /** Configuration flow sensor 17-007 */
+    @inherit(r)
+    @ext(0x11, 0x87, 0x00, 0x42)
+    model EhpFlowSensorConfiguration is readStatus;
+
+    /** Configuration flow sensor 17-007 */
+    @inherit(w)
+    @ext(0x11, 0x87, 0x00, 0x42)
+    model EhpFlowSensorConfigurationWrite is writeStatus;
+
+    /** Flow rate heating 17-008 */
+    @inherit(r)
+    @ext(0x11, 0x88, 0x00, 0x42)
+    model EhpFlowRateHeating is readFlow10;
+
+    /** Flow rate heating 17-008 */
+    @inherit(w)
+    @ext(0x11, 0x88, 0x00, 0x42)
+    model EhpFlowRateHeatingWrite is writeFlow10;
+
+    /** Flow rate hot water charging 17-009 */
+    @inherit(r)
+    @ext(0x11, 0x89, 0x00, 0x42)
+    model EhpHwFlowRate is readFlow10;
+
+    /** Flow rate hot water charging 17-009 */
+    @inherit(w)
+    @ext(0x11, 0x89, 0x00, 0x42)
+    model EhpHwFlowRateWrite is writeFlow10;
+
+    /** Power correction factor 17-012 */
+    @inherit(r)
+    @ext(0x11, 0x8c, 0x00, 0x42)
+    model EhpOffsetFactorOutput {
+      ...limits<SIN>;
+
+      @unit("%")
+      value: UIN;
+    }
+
+    /** Power correction factor 17-012 */
+    @inherit(w)
+    @ext(0x11, 0x8c, 0x00, 0x42)
+    model EhpOffsetFactorOutputWrite {
+      @unit("%")
+      value: UIN;
+    }
+
+    /** Configuration flow sensor hot water 17-014 */
+    @inherit(r)
+    @ext(0x11, 0x8e, 0x00, 0x42)
+    model EhpHwFlowSensorConfiguration is readStatus;
+
+    /** Configuration flow sensor hot water 17-014 */
+    @inherit(w)
+    @ext(0x11, 0x8e, 0x00, 0x42)
+    model EhpHwFlowSensorConfigurationWrite is writeStatus;
+
+    /** Power correction factor hot water 17-015 */
+    @inherit(r)
+    @ext(0x11, 0x8f, 0x00, 0x42)
+    model EhpHwOffsetFactor {
+      ...limits<SIN>;
+
+      @unit("%")
+      value: UIN;
+    }
+
+    /** Power correction factor hot water 17-015 */
+    @inherit(w)
+    @ext(0x11, 0x8f, 0x00, 0x42)
+    model EhpHwOffsetFactorWrite {
+      @unit("%")
+      value: UIN;
+    }
+
+    /** Flow rate separate hot water charging 17-016 */
+    @inherit(r)
+    @ext(0x11, 0x90, 0x00, 0x42)
+    model EhpHwFlowRateSep is readFlow10;
+
+    /** Flow rate separate hot water charging 17-016 */
+    @inherit(w)
+    @ext(0x11, 0x90, 0x00, 0x42)
+    model EhpHwFlowRateSepWrite is writeFlow10;
+
+    /** Heat generator pump power share for COP 17-017 */
+    @inherit(r)
+    @ext(0x11, 0x91, 0x00, 0x42)
+    model EhpPowerShareForCop {
+      ...limits<SIN>;
+
+      @unit("kW")
+      @divisor(100)
+      value: SIN;
+    }
+
+    /** Heat generator pump power share for COP 17-017 */
+    @inherit(w)
+    @ext(0x11, 0x91, 0x00, 0x42)
+    model EhpPowerShareForCopWrite {
+      @unit("kW")
+      @divisor(100)
+      value: SIN;
+    }
+
+    /** Heat source pump power share for COP 17-018 */
+    @inherit(r)
+    @ext(0x11, 0x92, 0x00, 0x42)
+    model EhpSourcePumpPowerShareForCop {
+      ...limits<SIN>;
+
+      @unit("kW")
+      @divisor(100)
+      value: SIN;
+    }
+
+    /** Heat source pump power share for COP 17-018 */
+    @inherit(w)
+    @ext(0x11, 0x92, 0x00, 0x42)
+    model EhpSourcePumpPowerShareForCopWrite {
+      @unit("kW")
+      @divisor(100)
+      value: SIN;
+    }
+
+    /** Heat generator pump 01-022 */
+    @inherit(r)
+    @ext(0x01, 0x96, 0x00, 0x42)
+    model EhpPump {
+      ...limits<SIN>;
+
+      /** Output for the heat generator pump */
+      @values(Values_OnOff)
+      value: status;
+    }
+
+    /** Heat source pump 01-077 */
+    @inherit(r)
+    @ext(0x01, 0xcd, 0x00, 0x42)
+    model EhpSourcePump {
+      ...limits<SIN>;
+
+      @values(Values_OnOff)
+      value: status;
     }
   }
-  namespace Ww_relais {
+  /** 2nd heat generator (e.g. electric heater) */
+  namespace Zh {
     /** default *r */
     @zz(0x15)
-    @base(0x6, 0x21, 0x76)
-    model r {}
-
-    /** Warmwasser Ladungsanforderung 01-054 */
-    @inherit(r)
-    @ext(0x80, 0, 0xe)
-    model Ladungsanforderung {
-      parameters: parameter1;
-
-      /** Stellgröße für eine Warmwasser-Zusatzheizung */
-      status: status;
-    }
-
-    /** Warmwasser Zirkulationspumpe 01-065 */
-    @inherit(r)
-    @ext(0x81, 0, 0xe)
-    model Zirkulationspumpe {
-      parameters: parameter1;
-
-      /** Stellgröße für eine Warmwasser Zirkulationspumpe */
-      status: status;
-    }
-
-    /** Warmwasser Ladepumpe 01-066 */
-    @inherit(r)
-    @ext(0x82, 0, 0xe)
-    model Ladungspumpe {
-      parameters: parameter1;
-
-      /** Stellgröße für eine Warmwasser Ladepumpe oder Umlenkventil */
-      status: status;
-    }
-  }
-  namespace Hk_ping {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21)
-    model r {}
-
-    /** Aussentemperatur 00-000 */
-    @inherit(r)
-    @ext(0, 0x80, 0, 0x4a)
-    model At {
-      parameters: parameter_temp10;
-
-      /** Aussentemperatur */
-      temp: temp10;
-    }
-
-    /** Raumtemperatur 00-001 */
-    @inherit(r)
-    @ext(0, 0x81, 0, 0x4a)
-    model Raumtemp {
-      parameters: parameter_temp10;
-
-      /** Raumtemperatur eines Heizkreises */
-      temp: temp10;
-    }
-
-    /** Heizkreis Vorlauftemperatur 00-002 */
-    @inherit(r)
-    @ext(0, 0x82, 0, 0x4a)
-    model Vl_temp_ist {
-      parameters: parameter_temp10;
-
-      /** Vorlauftemperatur eines Heizkreises */
-      temp: temp10;
-    }
-
-    /** Uhrzeit 02-072 */
-    @inherit(r)
-    @ext(0x2, 0xc8, 0, 0x4a)
-    model Time {
-      parameters: parameter1;
-
-      /** Uhrzeit */
-      time: MIN;
-    }
-
-    /** Wochentag 02-073 */
-    @inherit(r)
-    @ext(0x2, 0xc9, 0, 0x4a)
-    model Wd {
-      parameters: parameter_wd;
-
-      /** Wochentag */
-      day: BDY;
-    }
-
-    /** HK Staus Heizkreisregelung 02-051 */
-    @inherit(r)
-    @ext(0x2, 0xb3, 0, 0x4a)
-    model Status {
-      parameters: parameter1;
-
-      /** Zustand Heizkreisregelung */
-      @values(Values_status_23)
-      status: status;
-    }
-  }
-  namespace Hk_timeprogramm {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x22, 0x3)
-    model r {}
-
-    /** Zeitprogramm Heizung 1 Teil 1 */
-    @inherit(r)
-    @ext(0xbd, 0, 0x4a)
-    model Tp0_hzg1 {
-      mode: tp_mode;
-    }
-
-    /** Zeitprogramm Heizung 1 Teil 2 */
-    @inherit(r)
-    @ext(0xbd, 1, 0x4a)
-    model Tp1_hzg1 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 1 Teil 3 */
-    @inherit(r)
-    @ext(0xbd, 0x2, 0x4a)
-    model Tp2_hzg1 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 1 Teil 4 */
-    @inherit(r)
-    @ext(0xbd, 0x3, 0x4a)
-    model Tp3_hzg1 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 1 Teil 5 */
-    @inherit(r)
-    @ext(0xbd, 0x4, 0x4a)
-    model Tp4_hzg1 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 1 Teil 6 */
-    @inherit(r)
-    @ext(0xbd, 0x5, 0x4a)
-    model Tp5_hzg1 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 1 Teil 7 */
-    @inherit(r)
-    @ext(0xbd, 0x6, 0x4a)
-    model Tp6_hzg1 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 1 Teil 8 */
-    @inherit(r)
-    @ext(0xbd, 0x7, 0x4a)
-    model Tp7_hzg1 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 1 Teil 9 */
-    @inherit(r)
-    @ext(0xbd, 0x8, 0x4a)
-    model Tp8_hzg1 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 1 Teil 10 */
-    @inherit(r)
-    @ext(0xbd, 0x9, 0x4a)
-    model Tp9_hzg1 {
-      schedule: tp_8h;
-    }
-
-    /** Zeitprogramm Heizung 2 Teil 1 */
-    @inherit(r)
-    @ext(0xbe, 0, 0x4a)
-    model Tp0_hzg2 {
-      mode: tp_mode;
-    }
-
-    /** Zeitprogramm Heizung 2 Teil 2 */
-    @inherit(r)
-    @ext(0xbe, 1, 0x4a)
-    model Tp1_hzg2 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 2 Teil 3 */
-    @inherit(r)
-    @ext(0xbe, 0x2, 0x4a)
-    model Tp2_hzg2 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 2 Teil 4 */
-    @inherit(r)
-    @ext(0xbe, 0x3, 0x4a)
-    model Tp3_hzg2 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 2 Teil 5 */
-    @inherit(r)
-    @ext(0xbe, 0x4, 0x4a)
-    model Tp4_hzg2 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 2 Teil 6 */
-    @inherit(r)
-    @ext(0xbe, 0x5, 0x4a)
-    model Tp5_hzg2 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 2 Teil 7 */
-    @inherit(r)
-    @ext(0xbe, 0x6, 0x4a)
-    model Tp6_hzg2 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 2 Teil 8 */
-    @inherit(r)
-    @ext(0xbe, 0x7, 0x4a)
-    model Tp7_hzg2 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 2 Teil 9 */
-    @inherit(r)
-    @ext(0xbe, 0x8, 0x4a)
-    model Tp8_hzg2 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 2 Teil 10 */
-    @inherit(r)
-    @ext(0xbe, 0x9, 0x4a)
-    model Tp9_hzg2 {
-      schedule: tp_8h;
-    }
-
-    /** Zeitprogramm Heizung 3 Teil 1 */
-    @inherit(r)
-    @ext(0xbf, 0, 0x4a)
-    model Tp0_hzg3 {
-      mode: tp_mode;
-    }
-
-    /** Zeitprogramm Heizung 3 Teil 2 */
-    @inherit(r)
-    @ext(0xbf, 1, 0x4a)
-    model Tp1_hzg3 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 3 Teil 3 */
-    @inherit(r)
-    @ext(0xbf, 0x2, 0x4a)
-    model Tp2_hzg3 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 3 Teil 4 */
-    @inherit(r)
-    @ext(0xbf, 0x3, 0x4a)
-    model Tp3_hzg3 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 3 Teil 5 */
-    @inherit(r)
-    @ext(0xbf, 0x4, 0x4a)
-    model Tp4_hzg3 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 3 Teil 6 */
-    @inherit(r)
-    @ext(0xbf, 0x5, 0x4a)
-    model Tp5_hzg3 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 3 Teil 7 */
-    @inherit(r)
-    @ext(0xbf, 0x6, 0x4a)
-    model Tp6_hzg3 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 3 Teil 8 */
-    @inherit(r)
-    @ext(0xbf, 0x7, 0x4a)
-    model Tp7_hzg3 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 3 Teil 9 */
-    @inherit(r)
-    @ext(0xbf, 0x8, 0x4a)
-    model Tp8_hzg3 {
-      schedule: tp_20h;
-    }
-
-    /** Zeitprogramm Heizung 3 Teil 10 */
-    @inherit(r)
-    @ext(0xbf, 0x9, 0x4a)
-    model Tp9_hzg3 {
-      schedule: tp_8h;
-    }
-
-    /** Zeitprogramm Heizung 1 */
-    @inherit(r)
-    @ext(0xbd, 0, 0x4a)
-    @chain(
-      0,
-      #[0xbd, 1, 0x4a],
-      #[0xbd, 0x2, 0x4a],
-      #[0xbd, 0x3, 0x4a],
-      #[0xbd, 0x4, 0x4a],
-      #[0xbd, 0x5, 0x4a],
-      #[0xbd, 0x6, 0x4a],
-      #[0xbd, 0x7, 0x4a],
-      #[0xbd, 0x8, 0x4a],
-      #[0xbd, 0x9, 0x4a]
-    )
-    model Tp_hzg1 {
-      all: tp_all;
-    }
-
-    /** Zeitprogramm Heizung 2 */
-    @inherit(r)
-    @ext(0xbe, 0, 0x4a)
-    @chain(
-      0,
-      #[0xbe, 1, 0x4a],
-      #[0xbe, 0x2, 0x4a],
-      #[0xbe, 0x3, 0x4a],
-      #[0xbe, 0x4, 0x4a],
-      #[0xbe, 0x5, 0x4a],
-      #[0xbe, 0x6, 0x4a],
-      #[0xbe, 0x7, 0x4a],
-      #[0xbe, 0x8, 0x4a],
-      #[0xbe, 0x9, 0x4a]
-    )
-    model Tp_hzg2 {
-      all: tp_all;
-    }
-
-    /** Zeitprogramm Heizung 3 */
-    @inherit(r)
-    @ext(0xbf, 0, 0x4a)
-    @chain(
-      0,
-      #[0xbf, 1, 0x4a],
-      #[0xbf, 0x2, 0x4a],
-      #[0xbf, 0x3, 0x4a],
-      #[0xbf, 0x4, 0x4a],
-      #[0xbf, 0x5, 0x4a],
-      #[0xbf, 0x6, 0x4a],
-      #[0xbf, 0x7, 0x4a],
-      #[0xbf, 0x8, 0x4a],
-      #[0xbf, 0x9, 0x4a]
-    )
-    model Tp_hzg3 {
-      all: tp_all;
-    }
-  }
-  namespace Hk_stat {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x77)
-    model r {}
-
-    /** Aussentemperatur 00-000 */
-    @inherit(r)
-    @ext(0x80, 0, 0xa)
-    model At {
-      parameters: parameter_temp10;
-
-      /** HK Aussentemperatur */
-      temp: temp10;
-    }
-
-    /** Raumtemperatur Sollwert 01-001 */
-    @inherit(r)
-    @ext(0x81, 0, 0xa)
-    model Raumtemp_soll {
-      parameters: parameter_temp10;
-
-      /** Berechneter Sollwert für die Raumtemperatur */
-      temp: temp10;
-    }
-
-    /** Heizkreis Vorlauftemperatur Ist 00-002 */
-    @inherit(r)
-    @ext(0x82, 0, 0xa)
-    model Vl_temp_ist {
-      parameters: parameter_temp10;
-
-      /** Vorlauftemperatur eines Heizkreises */
-      temp: temp10;
-    }
-
-    /** Heizkreis Vorlauftemperatur Sollwert 01-002 */
-    @inherit(r)
-    @ext(0x83, 0, 0xa)
-    model Vl_temp_soll {
-      parameters: parameter_temp10;
-
-      /** Berechneter Sollwert für die Heizkreis Vorlauftemperatur */
-      temp: temp10;
-    }
-
-    /** Aussentemperatur Mittelwert 02-020 */
-    @inherit(r)
-    @ext(0x84, 0, 0xa)
-    model At_mittel {
-      parameters: parameter_temp10;
-
-      /** Berechneter Aussentemperatur Mittelwert */
-      temp: temp10;
-    }
-
-    /** Status Heizkreisregelung 02-051 */
-    @inherit(r)
-    @ext(0x85, 0, 0xa)
-    model Status {
-      parameters: parameter1;
-
-      /** Zustand Heizkreisregelung */
-      @values(Values_status_24)
-      status: status;
-    }
-  }
-  namespace Hk_param1 {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x63)
-    model r {}
-
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x67)
-    model r_1 {}
-  }
-  @condition(Globals.Parameter_level.status, "'User Level'")
-  namespace Hk_param1.userlevel {
-    /** Raumschutztemperatur 03-000 */
-    @inherit(r)
-    @ext(0x80, 0, 0xa)
-    model Temp_raumschutz {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Auslegungs Vorlauftemperatur 03-013 */
-    @inherit(r)
-    @ext(0x81, 0, 0xa)
-    model Temp_vl_auslegung {
-      parameters: parameter_temp2;
-      temp: temp2;
-    }
-
-    /** Heizgrenze Normalbetrieb 03-021 */
-    @inherit(r)
-    @ext(0x82, 0, 0xa)
-    model Temp_heizgrenze_normal {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Betriebswahl Heizung 03-050 */
-    @inherit(r)
-    @ext(0x83, 0, 0xa)
-    model Betriebswahl {
-      parameters: parameter1;
-
-      @values(Values_status_25)
-      status: status;
-    }
-
-    /** Normal Raumtemperatur Heizbetrieb 03-051 */
-    @inherit(r)
-    @ext(0x84, 0, 0xa)
-    model Temp_raum_normal {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Spar Raumtemperatur Heizbetrieb 03-053 */
-    @inherit(r)
-    @ext(0x85, 0, 0xa)
-    model Temp_raum_spar {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Behaglichkeit 03-058 */
-    @inherit(r)
-    @ext(0x86, 0, 0xa)
-    model Temp_behaglichkeit {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Solltemperatur Handbetrieb 07-009 */
-    @inherit(r_1)
-    @ext(0x80, 0, 0xa)
-    model Temp_soll_handbetrieb {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Applikationstyp Heizkreis 07-076 */
-    @inherit(r_1)
-    @ext(0x81, 0, 0xa)
-    model Applikationstyp {
-      parameters: parameter1;
-
-      @values(Values_status_26)
-      status: status;
-    }
-  }
-  namespace Hk_param2 {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x63)
+    @base(0x06, 0x21)
     model r {}
 
     /** default *w */
     @write
     @zz(0x10)
-    @base(0x6, 0x23, 0x63)
+    @base(0x06, 0x23)
     model w {}
 
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x67)
-    model r_1 {}
+    /** 2nd heat generator state 02-053 */
+    @inherit(r)
+    @ext(0x02, 0xb5, 0x00, 0x44)
+    model ZhOperatingState {
+      ...limits<SIN>;
+
+      @values(Values_ZhOperatingState)
+      value: status;
+    }
+
+    /** 2nd heat generator requested flow temperature setpoint 01-007 */
+    @inherit(r)
+    @ext(0x01, 0x87, 0x00, 0x44)
+    model ZhFlowTempSetpoint is readTemp10;
+
+    /** 2nd heat generator switching cycles 02-080 */
+    @inherit(r)
+    @ext(0x02, 0xd0, 0x00, 0x44)
+    model ZhSwitchingCycles {
+      ...limitsCounter;
+      value: HCD;
+    }
+
+    /** 2nd heat generator operating hours 02-081 */
+    @inherit(r)
+    @ext(0x02, 0xd1, 0x00, 0x44)
+    model ZhOperatingHours {
+      ...limitsCounter;
+      ...hours_minutes;
+    }
+
+    /** 2nd heat generator heating energy kWh part 23-001 */
+    @inherit(r)
+    @ext(0x17, 0x81, 0x00, 0x44)
+    model ZhHeatingEnergyKwh is readEnergyKwh10;
+
+    /** 2nd heat generator heating energy MWh part 23-010 */
+    @inherit(r)
+    @ext(0x17, 0x8a, 0x00, 0x44)
+    model ZhHeatingEnergyMwh is readEnergyMwh;
   }
-  @condition(Globals.Parameter_level.status, "'Expert Level'")
-  namespace Hk_param2.expertlevel {
-    /** Raumschutztemperatur 03-000 */
+  @condition(Globals.GlobalAccessLevel.value, "'expert'")
+  namespace Zh.expertlevel {
+    /** 2nd heat generator type 09-007 */
     @inherit(r)
-    @ext(0x80, 0, 0xa)
-    model Temp_raumschutz {
-      parameters: parameter_temp10;
-      temp: temp10;
+    @ext(0x09, 0x87, 0x00, 0x44)
+    model ZhType {
+      ...limits<SIN>;
+
+      @values(Values_EhpType)
+      value: status;
     }
 
-    /** Fusspunkt Vorlauftemperatur Heizbetrieb 03-001 */
+    /** 2nd heat generator manual mode setpoint 09-020 */
     @inherit(r)
-    @ext(0x81, 0, 0xa)
-    model Temp_vl_fusspunkt {
-      parameters: parameter_temp10;
-      temp: temp10;
+    @ext(0x09, 0x94, 0x00, 0x44)
+    model ZhManualModeTempSetpoint {
+      ...limits<temp10>;
+
+      /** Setpoint for the 2nd heat generator in manual mode. */
+      value: temp10;
     }
 
-    /** Heizgrenze Sparbetrieb 03-002 */
-    @inherit(r)
-    @ext(0x82, 0, 0xa)
-    model Heizgrenze_spar {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Startoptimierung Vorhaltezeit 03-006 */
-    @inherit(r)
-    @ext(0x83, 0, 0xa)
-    model Startopt_vorhaltezeit {
-      parameters: parameter1;
-
-      @unit("min")
-      @divisor(10)
-      time: UIN;
-    }
-
-    /** Raumtemperatur Kompensation 03-007 */
-    @inherit(r)
-    @ext(0x84, 0, 0xa)
-    model Temp_raum_kompensation {
-      parameters: parameter1;
-
-      @divisor(10)
-      status: UIN;
-    }
-
-    /** Auslegungs Aussentemperatur Heizbetrieb 03-012 */
-    @inherit(r)
-    @ext(0x85, 0, 0xa)
-    model Temp_aussen_auslegung {
-      parameters: parameter_temp1_1b;
-      temp: temp1_1b;
-    }
-
-    /** Auslegungs Vorlauftemperatur 03-013 */
-    @inherit(r)
-    @ext(0x86, 0, 0xa)
-    model Temp_vl_auslegung {
-      parameters: parameter_temp2;
-      temp: temp2;
-    }
-
-    /** Zeitkonstante für Aussentemperatur Mittelwertberechnung 03-020 */
-    @inherit(r)
-    @ext(0x87, 0, 0xa)
-    model Konst_at_mittelwert {
-      parameters: parameter1;
-
-      @unit("h")
-      time: UIN;
-    }
-
-    /** Heizgrenze Normalbetrieb 03-021 */
-    @inherit(r)
-    @ext(0x88, 0, 0xa)
-    model Temp_heizgrenze_normal {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Frostgrenze Aussentemperatur 03-023 */
-    @inherit(r)
-    @ext(0x89, 0, 0xa)
-    model Temp_aussen_frostgrenze {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Zeitkonstante für R 03-024 */
-    @inherit(r)
-    @ext(0x8a, 0, 0xa)
-    model Zeitkonstante {
-      parameters: parameter1;
-      time: UIN;
-    }
-
-    /** Abweichung forciert Heizen 03-025 */
-    @inherit(r)
-    @ext(0x8b, 0, 0xa)
-    model Abweichung_heizen_ein {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Abweichung Heizen aus 03-026 */
-    @inherit(r)
-    @ext(0x8c, 0, 0xa)
-    model Abweichung_heizen_aus {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Nachstellzeit Raumregler 03-030 */
-    @inherit(r)
-    @ext(0x8d, 0, 0xa)
-    model Nachstellzeit_raumregler {
-      parameters: parameter1;
-
-      @divisor(10)
-      time: UIN;
-    }
-
-    /** Betriebswahl Heizung 03-050 */
-    @inherit(r)
-    @ext(0x8e, 0, 0xa)
-    model Betriebswahl {
-      parameters: parameter1;
-
-      @values(Values_status_27)
-      status: status;
-    }
-
-    /** Normal Raumtemperatur Heizbetrieb 03-051 */
-    @inherit(r)
-    @ext(0x8f, 0, 0xa)
-    model Temp_raum_normal {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Spar Raumtemperatur Heizbetrieb 03-053 */
-    @inherit(r)
-    @ext(0x90, 0, 0xa)
-    model Temp_raum_spar {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Behaglichkeit 03-058 */
-    @inherit(r)
-    @ext(0x91, 0, 0xa)
-    model Temp_behaglichkeit {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Behaglichkeit 03-058 */
+    /** 2nd heat generator manual mode setpoint 09-020 */
     @inherit(w)
-    @ext(0x91, 0, 0xa)
-    model Settemp_behaglichkeit {
-      temp: temp10;
+    @ext(0x09, 0x94, 0x00, 0x44)
+    model ZhManualModeTempSetpointWrite {
+      /** Setpoint for the 2nd heat generator in manual mode. */
+      value: temp10;
     }
 
-    /** Fernbedienung vorh 03-091 */
+    /** 2nd heat generator operating mode 09-075 */
     @inherit(r)
-    @ext(0x92, 0, 0xa)
-    model Fernbedienung {
-      parameters: parameter1;
-      status: status;
+    @ext(0x09, 0xcb, 0x00, 0x44)
+    model ZhOperatingMode {
+      ...limits<SIN>;
+
+      /** In manual heating mode the 2nd heat generator is requested permanently with the manual setpoint 09-020. */
+      @values(Values_ZhOperatingMode)
+      value: status;
     }
 
-    /** Ferien Zonenzuordnung 03-092 */
-    @inherit(r)
-    @ext(0x93, 0, 0xa)
-    model Zone_ferien {
-      parameters: parameter1;
-
-      /** Nutzung des lokalen Ferienprogramms oder das eines bestehenden Heizkreises */
-      status: status;
-    }
-
-    /** Timer Zonenzuordnung 03-093 */
-    @inherit(r)
-    @ext(0x94, 0, 0xa)
-    model Zone_timer {
-      parameters: parameter1;
-
-      /** Nutzung der lokalen Timerfunktionen oder die eines bestehenden Heizkreises */
-      status: status;
-    }
-
-    /** Betriebswahl Zonenzuordnung 03-094 */
-    @inherit(r)
-    @ext(0x95, 0, 0xa)
-    model Zone_betriebswahl {
-      parameters: parameter1;
-
-      /** Nutzung der lokalen Betriebswahl oder die eines bestehenden Heizkreises */
-      status: status;
-    }
-
-    /** Zeitprogramm Zonenzuordnung 03-095 */
-    @inherit(r)
-    @ext(0x96, 0, 0xa)
-    model Zone_zeitprogramm {
-      parameters: parameter1;
-
-      /** Nutzung des lokalen Zeitprogramms oder das eines bestehenden Heizkreises */
-      status: status;
-    }
-
-    /** Temperatur Zonenzuordnung 03-096 */
-    @inherit(r)
-    @ext(0x97, 0, 0xa)
-    model Zone_temperatur {
-      parameters: parameter1;
-      status: status;
-    }
-
-    /** Minimale Anlagetemperatur 03-110 */
-    @inherit(r)
-    @ext(0x98, 0, 0xa)
-    model Temp_anlage_min {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Abschaltdifferenz Anlagetemperatur 03-111 */
-    @inherit(r)
-    @ext(0x99, 0, 0xa)
-    model Abschaltdifferenz {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Proportionalbereich Mischerregelung 07-000 */
-    @inherit(r_1)
-    @ext(0x80, 0, 0xa)
-    model Proportionalbereich_mischer {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Wärmeerzeuger Überhöhung Vorlaufsollwert 07-001 */
-    @inherit(r_1)
-    @ext(0x81, 0, 0xa)
-    model We_vl_soll_ueberhoehung {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Minimale Vorlauftemperatur 07-002 */
-    @inherit(r_1)
-    @ext(0x82, 0, 0xa)
-    model Temp_vl_min {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Pumpennachlauf Heizkreis 07-003 */
-    @inherit(r_1)
-    @ext(0x83, 0, 0xa)
-    model Nachlauf_pumpe {
-      parameters: parameter_temp10;
-
-      @unit("min")
-      @divisor(10)
-      time: UIN;
-    }
-
-    /** Heizkreistyp 07-005 */
-    @inherit(r_1)
-    @ext(0x84, 0, 0xa)
-    model Heizkreistyp {
-      parameters: parameter1;
-
-      @values(Values_status_28)
-      status: status;
-    }
-
-    /** Vorlauf Maximaltemperatur 07-008 */
-    @inherit(r_1)
-    @ext(0x85, 0, 0xa)
-    model Temp_vl_max {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Solltemperatur Handbetrieb 07-009 */
-    @inherit(r_1)
-    @ext(0x86, 0, 0xa)
-    model Temp_soll_handbetrieb {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Heizkreisüberhöhung Niedertarif 07-031 */
-    @inherit(r_1)
-    @ext(0x87, 0, 0xa)
-    model Ueberhoehung_hk_niedertarif {
-      parameters: parameter_temp2;
-      temp: temp2;
-    }
-
-    /** Energiezwangzahl 07-034 */
-    @inherit(r_1)
-    @ext(0x88, 0, 0xa)
-    model Energiezwangzahl {
-      parameters: parameter1;
-
-      @values(Values_status_29)
-      status: status;
-    }
-
-    /** Mischer Neutralzone 07-041 */
-    @inherit(r_1)
-    @ext(0x89, 0, 0xa)
-    model Mischer_neutralzone {
-      parameters: parameter_temp10;
-
-      @unit("K")
-      @divisor(10)
-      temp: UIN;
-    }
-
-    /** Applikationstyp Heizkreis 07-076 */
-    @inherit(r_1)
-    @ext(0x8a, 0, 0xa)
-    model Applikationstyp {
-      parameters: parameter1;
-
-      @values(Values_status_30)
-      status: status;
+    /** 2nd heat generator operating mode 09-075 */
+    @inherit(w)
+    @ext(0x09, 0xcb, 0x00, 0x44)
+    model ZhOperatingModeWrite {
+      /** In manual heating mode the 2nd heat generator is requested permanently with the manual setpoint 09-020. */
+      @values(Values_ZhOperatingMode)
+      value: status;
     }
   }
-  namespace Hk_relais {
+  /** Hot water */
+  namespace Ww {
     /** default *r */
     @zz(0x15)
-    @base(0x6, 0x21, 0x75)
+    @base(0x06, 0x21)
     model r {}
 
-    /** Heizkreispumpe 01-020 */
-    @inherit(r)
-    @ext(0x80, 0, 0xa)
-    model Hk_pumpe {
-      parameters: parameter1;
+    /** default *r for block reads (0622) */
+    @zz(0x15)
+    @base(0x06, 0x22)
+    model r22 {}
 
-      /** Stellgröße für eine Heizkreispumpe */
-      status: status;
+    /** default *w */
+    @write
+    @zz(0x10)
+    @base(0x06, 0x23)
+    model w {}
+
+    /** Hot water time program 05-061 */
+    @inherit(r22)
+    @ext(0x05, 0xbd, 0x00, 0x4e)
+    @chain(
+      10,
+      #[0x05, 0xbd, 0x01, 0x4e],
+      #[0x05, 0xbd, 0x02, 0x4e],
+      #[0x05, 0xbd, 0x03, 0x4e],
+      #[0x05, 0xbd, 0x04, 0x4e],
+      #[0x05, 0xbd, 0x05, 0x4e],
+      #[0x05, 0xbd, 0x06, 0x4e],
+      #[0x05, 0xbd, 0x07, 0x4e],
+      #[0x05, 0xbd, 0x08, 0x4e],
+      #[0x05, 0xbd, 0x09, 0x4e]
+    )
+    model HwcSchedule is schedule;
+
+    /** Hot water time program 05-061, write part 0 (assignment, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbd, 0x00, 0x4e)
+    model HwcScheduleWritePart0 is writePart10;
+
+    /** Hot water time program 05-061, write part 1 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbd, 0x01, 0x4e)
+    model HwcScheduleWritePart1 is writePart10;
+
+    /** Hot water time program 05-061, write part 2 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbd, 0x02, 0x4e)
+    model HwcScheduleWritePart2 is writePart10;
+
+    /** Hot water time program 05-061, write part 3 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbd, 0x03, 0x4e)
+    model HwcScheduleWritePart3 is writePart10;
+
+    /** Hot water time program 05-061, write part 4 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbd, 0x04, 0x4e)
+    model HwcScheduleWritePart4 is writePart10;
+
+    /** Hot water time program 05-061, write part 5 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbd, 0x05, 0x4e)
+    model HwcScheduleWritePart5 is writePart10;
+
+    /** Hot water time program 05-061, write part 6 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbd, 0x06, 0x4e)
+    model HwcScheduleWritePart6 is writePart10;
+
+    /** Hot water time program 05-061, write part 7 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbd, 0x07, 0x4e)
+    model HwcScheduleWritePart7 is writePart10;
+
+    /** Hot water time program 05-061, write part 8 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbd, 0x08, 0x4e)
+    model HwcScheduleWritePart8 is writePart10;
+
+    /** Hot water time program 05-061, write part 9 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbd, 0x09, 0x4e)
+    model HwcScheduleWritePart9 is writePart4;
+
+    /** Circulation time program 05-064 */
+    @inherit(r22)
+    @ext(0x05, 0xc0, 0x00, 0x4e)
+    @chain(
+      10,
+      #[0x05, 0xc0, 0x01, 0x4e],
+      #[0x05, 0xc0, 0x02, 0x4e],
+      #[0x05, 0xc0, 0x03, 0x4e],
+      #[0x05, 0xc0, 0x04, 0x4e],
+      #[0x05, 0xc0, 0x05, 0x4e],
+      #[0x05, 0xc0, 0x06, 0x4e],
+      #[0x05, 0xc0, 0x07, 0x4e],
+      #[0x05, 0xc0, 0x08, 0x4e],
+      #[0x05, 0xc0, 0x09, 0x4e]
+    )
+    model HwcCirculationSchedule is schedule;
+
+    /** Circulation time program 05-064, write part 0 (assignment, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xc0, 0x00, 0x4e)
+    model HwcCirculationScheduleWritePart0 is writePart10;
+
+    /** Circulation time program 05-064, write part 1 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xc0, 0x01, 0x4e)
+    model HwcCirculationScheduleWritePart1 is writePart10;
+
+    /** Circulation time program 05-064, write part 2 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xc0, 0x02, 0x4e)
+    model HwcCirculationScheduleWritePart2 is writePart10;
+
+    /** Circulation time program 05-064, write part 3 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xc0, 0x03, 0x4e)
+    model HwcCirculationScheduleWritePart3 is writePart10;
+
+    /** Circulation time program 05-064, write part 4 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xc0, 0x04, 0x4e)
+    model HwcCirculationScheduleWritePart4 is writePart10;
+
+    /** Circulation time program 05-064, write part 5 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xc0, 0x05, 0x4e)
+    model HwcCirculationScheduleWritePart5 is writePart10;
+
+    /** Circulation time program 05-064, write part 6 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xc0, 0x06, 0x4e)
+    model HwcCirculationScheduleWritePart6 is writePart10;
+
+    /** Circulation time program 05-064, write part 7 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xc0, 0x07, 0x4e)
+    model HwcCirculationScheduleWritePart7 is writePart10;
+
+    /** Circulation time program 05-064, write part 8 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xc0, 0x08, 0x4e)
+    model HwcCirculationScheduleWritePart8 is writePart10;
+
+    /** Circulation time program 05-064, write part 9 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xc0, 0x09, 0x4e)
+    model HwcCirculationScheduleWritePart9 is writePart4;
+
+    /** Legionella protection time program 05-062 */
+    @inherit(r22)
+    @ext(0x05, 0xbe, 0x00, 0x4e)
+    @chain(
+      10,
+      #[0x05, 0xbe, 0x01, 0x4e],
+      #[0x05, 0xbe, 0x02, 0x4e],
+      #[0x05, 0xbe, 0x03, 0x4e],
+      #[0x05, 0xbe, 0x04, 0x4e],
+      #[0x05, 0xbe, 0x05, 0x4e],
+      #[0x05, 0xbe, 0x06, 0x4e],
+      #[0x05, 0xbe, 0x07, 0x4e],
+      #[0x05, 0xbe, 0x08, 0x4e],
+      #[0x05, 0xbe, 0x09, 0x4e]
+    )
+    model HwcLegionellaProtectionSchedule is schedule;
+
+    /** Legionella protection time program 05-062, write part 0 (assignment, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbe, 0x00, 0x4e)
+    model HwcLegionellaProtectionScheduleWritePart0 is writePart10;
+
+    /** Legionella protection time program 05-062, write part 1 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbe, 0x01, 0x4e)
+    model HwcLegionellaProtectionScheduleWritePart1 is writePart10;
+
+    /** Legionella protection time program 05-062, write part 2 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbe, 0x02, 0x4e)
+    model HwcLegionellaProtectionScheduleWritePart2 is writePart10;
+
+    /** Legionella protection time program 05-062, write part 3 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbe, 0x03, 0x4e)
+    model HwcLegionellaProtectionScheduleWritePart3 is writePart10;
+
+    /** Legionella protection time program 05-062, write part 4 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbe, 0x04, 0x4e)
+    model HwcLegionellaProtectionScheduleWritePart4 is writePart10;
+
+    /** Legionella protection time program 05-062, write part 5 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbe, 0x05, 0x4e)
+    model HwcLegionellaProtectionScheduleWritePart5 is writePart10;
+
+    /** Legionella protection time program 05-062, write part 6 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbe, 0x06, 0x4e)
+    model HwcLegionellaProtectionScheduleWritePart6 is writePart10;
+
+    /** Legionella protection time program 05-062, write part 7 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbe, 0x07, 0x4e)
+    model HwcLegionellaProtectionScheduleWritePart7 is writePart10;
+
+    /** Legionella protection time program 05-062, write part 8 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbe, 0x08, 0x4e)
+    model HwcLegionellaProtectionScheduleWritePart8 is writePart10;
+
+    /** Legionella protection time program 05-062, write part 9 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x05, 0xbe, 0x09, 0x4e)
+    model HwcLegionellaProtectionScheduleWritePart9 is writePart4;
+
+    /** Hot water temperature 00-004 */
+    @inherit(r)
+    @ext(0x00, 0x84, 0x00, 0x4e)
+    model HwcTempActual {
+      ...limits<temp10>;
+
+      /** Upper hot water storage temperature */
+      value: temp10;
     }
 
-    /** Mischer 01-021 */
+    /** Hot water temperature setpoint 01-004 */
     @inherit(r)
-    @ext(0x81, 0, 0xa)
-    model Hk_mischer {
-      parameters: parameter_range;
+    @ext(0x01, 0x84, 0x00, 0x4e)
+    model HwcTempSetpointCalculated {
+      ...limits<temp10>;
 
-      /** Stellgröße für ein Heizkreis Mischventil */
+      /** Calculated setpoint for the hot water temperature */
+      value: temp10;
+    }
+
+    /** Hot water control state 02-052 */
+    @inherit(r)
+    @ext(0x02, 0xb4, 0x00, 0x4e)
+    model HwcOperatingState {
+      ...limits<SIN>;
+
+      /** Hot water control state */
+      @values(Values_HwcOperatingState)
+      value: status;
+    }
+
+    /** Hot water operating mode 05-050 */
+    @inherit(r)
+    @ext(0x05, 0xb2, 0x00, 0x4e)
+    model HwcOperatingMode {
+      ...limits<SIN>;
+
+      /** Hot water operating mode */
+      @values(Values_HwcOperatingMode)
+      value: status;
+    }
+
+    /** Hot water operating mode 05-050 */
+    @inherit(w)
+    @ext(0x05, 0xb2, 0x00, 0x4e)
+    model HwcOperatingModeWrite {
+      /** Hot water operating mode */
+      @values(Values_HwcOperatingMode)
+      value: status;
+    }
+
+    /** Normal hot water temperature 05-051 */
+    @inherit(r)
+    @ext(0x05, 0xb3, 0x00, 0x4e)
+    model HwcComfortTempSetpoint {
+      ...limits<temp10>;
+
+      /** Hot water setpoint */
+      value: temp10;
+    }
+
+    /** Normal hot water temperature 05-051 */
+    @inherit(w)
+    @ext(0x05, 0xb3, 0x00, 0x4e)
+    model HwcComfortTempSetpointWrite {
+      /** Hot water setpoint */
+      value: temp10;
+    }
+
+    /** Hot water application type 05-076 */
+    @inherit(r)
+    @ext(0x05, 0xcc, 0x00, 0x4e)
+    model HwcApplicationType {
+      ...limits<SIN>;
+
+      /** Selects a predefined application type */
+      @values(Values_HwcApplicationType)
+      value: status;
+    }
+
+    /** Hot water application type 05-076 */
+    @inherit(w)
+    @ext(0x05, 0xcc, 0x00, 0x4e)
+    model HwcApplicationTypeWrite {
+      /** Selects a predefined application type */
+      @values(Values_HwcApplicationType)
+      value: status;
+    }
+
+    /** Hot water charging request 01-054 */
+    @inherit(r)
+    @ext(0x01, 0xb6, 0x00, 0x4e)
+    model HwcChargingRequest {
+      ...limits<SIN>;
+
+      /** Output for the hot water charging request */
+      @values(Values_OnOff)
+      value: status;
+    }
+
+    /** Hot water circulation pump 01-065 */
+    @inherit(r)
+    @ext(0x01, 0xc1, 0x00, 0x4e)
+    model HwcCirculationPump {
+      ...limits<SIN>;
+
+      /** Output for a hot water circulation pump */
+      @values(Values_OnOff)
+      value: status;
+    }
+
+    /** Hot water charging pump 01-066 */
+    @inherit(r)
+    @ext(0x01, 0xc2, 0x00, 0x4e)
+    model HwcChargingPump {
+      ...limits<SIN>;
+
+      /** Output for a hot water charging pump or diverter valve */
+      @values(Values_OnOff)
+      value: status;
+    }
+
+    /** Hot water party timer 02-011 */
+    @inherit(r)
+    @ext(0x02, 0x8b, 0x00, 0x4e)
+    model HwcPartyTimer is readMinutes;
+  }
+  @condition(Globals.GlobalAccessLevel.value, "'expert'")
+  namespace Ww.expertlevel {
+    /** Holiday zone assignment 03-092 */
+    @inherit(r)
+    @ext(0x03, 0xdc, 0x00, 0x4e)
+    model HwcZoneHoliday {
+      ...limits<SIN>;
+
+      /** Use the local holiday program or that of an existing heating circuit */
+      value: status;
+    }
+
+    /** Holiday zone assignment 03-092 */
+    @inherit(w)
+    @ext(0x03, 0xdc, 0x00, 0x4e)
+    model HwcZoneHolidayWrite {
+      /** Use the local holiday program or that of an existing heating circuit */
+      value: status;
+    }
+
+    /** Timer zone assignment 03-093 */
+    @inherit(r)
+    @ext(0x03, 0xdd, 0x00, 0x4e)
+    model HwcZoneTimer {
+      ...limits<SIN>;
+
+      /** Use the local timer functions or those of an existing heating circuit */
+      value: status;
+    }
+
+    /** Timer zone assignment 03-093 */
+    @inherit(w)
+    @ext(0x03, 0xdd, 0x00, 0x4e)
+    model HwcZoneTimerWrite {
+      /** Use the local timer functions or those of an existing heating circuit */
+      value: status;
+    }
+
+    /** Operating mode zone assignment 03-094 */
+    @inherit(r)
+    @ext(0x03, 0xde, 0x00, 0x4e)
+    model HwcZoneOperatingMode {
+      ...limits<SIN>;
+
+      /** Use the local operating mode or that of an existing heating circuit */
+      value: status;
+    }
+
+    /** Operating mode zone assignment 03-094 */
+    @inherit(w)
+    @ext(0x03, 0xde, 0x00, 0x4e)
+    model HwcZoneOperatingModeWrite {
+      /** Use the local operating mode or that of an existing heating circuit */
+      value: status;
+    }
+
+    /** Time program zone assignment 03-095 */
+    @inherit(r)
+    @ext(0x03, 0xdf, 0x00, 0x4e)
+    model HwcZoneProgram {
+      ...limits<SIN>;
+
+      /** Use the local time program or that of an existing heating circuit */
+      value: status;
+    }
+
+    /** Time program zone assignment 03-095 */
+    @inherit(w)
+    @ext(0x03, 0xdf, 0x00, 0x4e)
+    model HwcZoneProgramWrite {
+      /** Use the local time program or that of an existing heating circuit */
+      value: status;
+    }
+
+    /** Hot water switch-on differential 05-000 */
+    @inherit(r)
+    @ext(0x05, 0x80, 0x00, 0x4e)
+    model HwcStartupDifferentialTemp {
+      ...limits<temp10K>;
+
+      /** Hot water charging starts when the hot water temperature falls below its setpoint by this value */
+      @unit("K")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Hot water switch-on differential 05-000 */
+    @inherit(w)
+    @ext(0x05, 0x80, 0x00, 0x4e)
+    model HwcStartupDifferentialTempWrite {
+      /** Hot water charging starts when the hot water temperature falls below its setpoint by this value */
+      @unit("K")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Charging setpoint increase 05-001 */
+    @inherit(r)
+    @ext(0x05, 0x81, 0x00, 0x4e)
+    model HwcLoadingOffset {
+      ...limits<temp10K>;
+
+      /** Increase of the charging setpoint */
+      @unit("K")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Charging setpoint increase 05-001 */
+    @inherit(w)
+    @ext(0x05, 0x81, 0x00, 0x4e)
+    model HwcLoadingOffsetWrite {
+      /** Increase of the charging setpoint */
+      @unit("K")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Hot water charging priority 05-002 */
+    @inherit(r)
+    @ext(0x05, 0x82, 0x00, 0x4e)
+    model HwcChargingPriority {
+      ...limits<SIN>;
+
+      /** Charging priority */
+      @unit("h")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Hot water charging priority 05-002 */
+    @inherit(w)
+    @ext(0x05, 0x82, 0x00, 0x4e)
+    model HwcChargingPriorityWrite {
+      /** Charging priority */
+      @unit("h")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Hot water charging pump overrun time 05-003 */
+    @inherit(r)
+    @ext(0x05, 0x83, 0x00, 0x4e)
+    model HwcOverrunTimeChargingPump {
+      ...limits1<mins10_uch>;
+
+      /** After hot water charging, the charging pump keeps running for this time */
+      value: mins10_uch;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Hot water charging pump overrun time 05-003 */
+    @inherit(w)
+    @ext(0x05, 0x83, 0x00, 0x4e)
+    model HwcOverrunTimeChargingPumpWrite {
+      /** After hot water charging, the charging pump keeps running for this time */
+      value: mins10_uch;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Legionella protection temperature 05-004 */
+    @inherit(r)
+    @ext(0x05, 0x84, 0x00, 0x4e)
+    model HwcTempLegionellaProtection {
+      ...limits<temp10>;
+
+      /** Legionella protection or comfort hot water temperature */
+      value: temp10;
+    }
+
+    /** Legionella protection temperature 05-004 */
+    @inherit(w)
+    @ext(0x05, 0x84, 0x00, 0x4e)
+    model HwcTempLegionellaProtectionWrite {
+      /** Legionella protection or comfort hot water temperature */
+      value: temp10;
+    }
+
+    /** Charging pump overrun mode 05-005 */
+    @inherit(r)
+    @ext(0x05, 0x85, 0x00, 0x4e)
+    model HwcModeChargingPumpOverrun {
+      ...limits<SIN>;
+
+      /** Mode of the charging pump control */
+      @values(Values_HwcModeChargingPumpOverrun)
+      value: status;
+    }
+
+    /** Charging pump overrun mode 05-005 */
+    @inherit(w)
+    @ext(0x05, 0x85, 0x00, 0x4e)
+    model HwcModeChargingPumpOverrunWrite {
+      /** Mode of the charging pump control */
+      @values(Values_HwcModeChargingPumpOverrun)
+      value: status;
+    }
+
+    /** Circulation pump 05-006 */
+    @inherit(r)
+    @ext(0x05, 0x86, 0x00, 0x4e)
+    model HwcCirculationPumpOperatingMode {
+      ...limits<SIN>;
+
+      /** Enables the circulation pump function */
+      @values(Values_HwcCirculationPumpOperatingMode)
+      value: status;
+    }
+
+    /** Circulation pump 05-006 */
+    @inherit(w)
+    @ext(0x05, 0x86, 0x00, 0x4e)
+    model HwcCirculationPumpOperatingModeWrite {
+      /** Enables the circulation pump function */
+      @values(Values_HwcCirculationPumpOperatingMode)
+      value: status;
+    }
+
+    /** Pump request hot water charging 05-007 */
+    @inherit(r)
+    @ext(0x05, 0x87, 0x00, 0x4e)
+    model HwcPump {
+      ...limits<SIN>;
+
+      /** Enables the heating circuit pump for hot water charging */
+      @values(Values_HwcPump)
+      value: status;
+    }
+
+    /** Pump request hot water charging 05-007 */
+    @inherit(w)
+    @ext(0x05, 0x87, 0x00, 0x4e)
+    model HwcPumpWrite {
+      /** Enables the heating circuit pump for hot water charging */
+      @values(Values_HwcPump)
+      value: status;
+    }
+
+    /** Recharging enable temperature 05-010 */
+    @inherit(r)
+    @ext(0x05, 0x8a, 0x00, 0x4e)
+    model HwcTempEnableRechargingTime {
+      ...limits<temp10>;
+
+      /** Above this hot water temperature the charging request to the central heat generator is switched off and an internal hot water charging is switched on */
+      value: temp10;
+    }
+
+    /** Recharging enable temperature 05-010 */
+    @inherit(w)
+    @ext(0x05, 0x8a, 0x00, 0x4e)
+    model HwcTempEnableRechargingTimeWrite {
+      /** Above this hot water temperature the charging request to the central heat generator is switched off and an internal hot water charging is switched on */
+      value: temp10;
+    }
+
+    /** Hot water charging mode 05-011 */
+    @inherit(r)
+    @ext(0x05, 0x8b, 0x00, 0x4e)
+    model HwcModeCharging {
+      ...limits<SIN>;
+
+      /** Hot water mode */
+      @values(Values_HwcModeCharging)
+      value: status;
+    }
+
+    /** Hot water charging mode 05-011 */
+    @inherit(w)
+    @ext(0x05, 0x8b, 0x00, 0x4e)
+    model HwcModeChargingWrite {
+      /** Hot water mode */
+      @values(Values_HwcModeCharging)
+      value: status;
+    }
+
+    /** Hot water setpoint reduction on fault 05-013 */
+    @inherit(r)
+    @ext(0x05, 0x8d, 0x00, 0x4e)
+    model HwcReductionTempOnError {
+      ...limits1<temp2K_uch>;
+
+      /** On a heat generator fault the hot water setpoint is reduced by this value */
+      value: temp2K_uch;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Hot water setpoint reduction on fault 05-013 */
+    @inherit(w)
+    @ext(0x05, 0x8d, 0x00, 0x4e)
+    model HwcReductionTempOnErrorWrite {
+      /** On a heat generator fault the hot water setpoint is reduced by this value */
+      value: temp2K_uch;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Forced energy number 05-039 */
+    @inherit(r)
+    @ext(0x05, 0xa7, 0x00, 0x4e)
+    model HwcForcedEnergyNumber {
+      ...limits<SIN>;
+
+      /** Reaction of the hot water circuit to forced energy */
+      @values(Values_ForcedEnergyNumber)
+      value: status;
+    }
+
+    /** Forced energy number 05-039 */
+    @inherit(w)
+    @ext(0x05, 0xa7, 0x00, 0x4e)
+    model HwcForcedEnergyNumberWrite {
+      /** Reaction of the hot water circuit to forced energy */
+      @values(Values_ForcedEnergyNumber)
+      value: status;
+    }
+
+    /** Hot water fault duration 05-040 */
+    @inherit(r)
+    @ext(0x05, 0xa8, 0x00, 0x4e)
+    model HwcErrorDuration {
+      ...limits1<hours10_uch>;
+
+      /** A fault is raised when the hot water temperature stays more than 5 K below its setpoint for longer than this time. 0=no fault */
+      value: hours10_uch;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Hot water fault duration 05-040 */
+    @inherit(w)
+    @ext(0x05, 0xa8, 0x00, 0x4e)
+    model HwcErrorDurationWrite {
+      /** A fault is raised when the hot water temperature stays more than 5 K below its setpoint for longer than this time. 0=no fault */
+      value: hours10_uch;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Maximum hot water setpoint limit 05-057 */
+    @inherit(r)
+    @ext(0x05, 0xb9, 0x00, 0x4e)
+    model HwcTempMaxLimit {
+      ...limits<SIN>;
+
+      /** Limits the range of the hot water setpoint (05-051). */
+      @unit("°C")
+      value: UIN;
+    }
+
+    /** Maximum hot water setpoint limit 05-057 */
+    @inherit(w)
+    @ext(0x05, 0xb9, 0x00, 0x4e)
+    model HwcTempMaxLimitWrite {
+      /** Limits the range of the hot water setpoint (05-051). */
+      @unit("°C")
+      value: UIN;
+    }
+
+    /** Maximum hot water charging time 05-081 */
+    @inherit(r)
+    @ext(0x05, 0xd1, 0x00, 0x4e)
+    model HwcChargingTimeMax {
+      ...limits1<hours2_uch>;
+
+      /** When the maximum charging time is exceeded, charging stops and only starts again when the switch-on differential (05-000) is exceeded. */
+      value: hours2_uch;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Maximum hot water charging time 05-081 */
+    @inherit(w)
+    @ext(0x05, 0xd1, 0x00, 0x4e)
+    model HwcChargingTimeMaxWrite {
+      /** When the maximum charging time is exceeded, charging stops and only starts again when the switch-on differential (05-000) is exceeded. */
+      value: hours2_uch;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Maximum recharging time after charging stop 05-082 */
+    @inherit(r)
+    @ext(0x05, 0xd2, 0x00, 0x4e)
+    model HwcRechargingTimeMax {
+      ...limits1<hours2_uch>;
+
+      /** With hot water mode (05-011) 6 or 7, recharging ends after this time. 0 disables recharging. */
+      value: hours2_uch;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Maximum recharging time after charging stop 05-082 */
+    @inherit(w)
+    @ext(0x05, 0xd2, 0x00, 0x4e)
+    model HwcRechargingTimeMaxWrite {
+      /** With hot water mode (05-011) 6 or 7, recharging ends after this time. 0 disables recharging. */
+      value: hours2_uch;
+
+      @maxLength(1) ign: IGN;
+    }
+  }
+  /** Heating circuit */
+  namespace Hk {
+    /** default *r */
+    @zz(0x15)
+    @base(0x06, 0x21)
+    model r {}
+
+    /** default *r for block reads (0622) */
+    @zz(0x15)
+    @base(0x06, 0x22)
+    model r22 {}
+
+    /** default *w */
+    @write
+    @zz(0x10)
+    @base(0x06, 0x23)
+    model w {}
+
+    /** Room temperature 00-001 */
+    @inherit(r)
+    @ext(0x00, 0x81, 0x00, 0x4a)
+    model HcRoomTemp {
+      ...limits<temp10>;
+
+      /** Room temperature of a heating circuit */
+      value: temp10;
+    }
+
+    /** Heating time program 1 03-061 */
+    @inherit(r22)
+    @ext(0x03, 0xbd, 0x00, 0x4a)
+    @chain(
+      10,
+      #[0x03, 0xbd, 0x01, 0x4a],
+      #[0x03, 0xbd, 0x02, 0x4a],
+      #[0x03, 0xbd, 0x03, 0x4a],
+      #[0x03, 0xbd, 0x04, 0x4a],
+      #[0x03, 0xbd, 0x05, 0x4a],
+      #[0x03, 0xbd, 0x06, 0x4a],
+      #[0x03, 0xbd, 0x07, 0x4a],
+      #[0x03, 0xbd, 0x08, 0x4a],
+      #[0x03, 0xbd, 0x09, 0x4a]
+    )
+    model HcSchedule1 is schedule;
+
+    /** Heating time program 1 03-061, write part 0 (assignment, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbd, 0x00, 0x4a)
+    model HcSchedule1WritePart0 is writePart10;
+
+    /** Heating time program 1 03-061, write part 1 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbd, 0x01, 0x4a)
+    model HcSchedule1WritePart1 is writePart10;
+
+    /** Heating time program 1 03-061, write part 2 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbd, 0x02, 0x4a)
+    model HcSchedule1WritePart2 is writePart10;
+
+    /** Heating time program 1 03-061, write part 3 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbd, 0x03, 0x4a)
+    model HcSchedule1WritePart3 is writePart10;
+
+    /** Heating time program 1 03-061, write part 4 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbd, 0x04, 0x4a)
+    model HcSchedule1WritePart4 is writePart10;
+
+    /** Heating time program 1 03-061, write part 5 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbd, 0x05, 0x4a)
+    model HcSchedule1WritePart5 is writePart10;
+
+    /** Heating time program 1 03-061, write part 6 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbd, 0x06, 0x4a)
+    model HcSchedule1WritePart6 is writePart10;
+
+    /** Heating time program 1 03-061, write part 7 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbd, 0x07, 0x4a)
+    model HcSchedule1WritePart7 is writePart10;
+
+    /** Heating time program 1 03-061, write part 8 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbd, 0x08, 0x4a)
+    model HcSchedule1WritePart8 is writePart10;
+
+    /** Heating time program 1 03-061, write part 9 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbd, 0x09, 0x4a)
+    model HcSchedule1WritePart9 is writePart4;
+
+    /** Heating time program 2 03-062 */
+    @inherit(r22)
+    @ext(0x03, 0xbe, 0x00, 0x4a)
+    @chain(
+      10,
+      #[0x03, 0xbe, 0x01, 0x4a],
+      #[0x03, 0xbe, 0x02, 0x4a],
+      #[0x03, 0xbe, 0x03, 0x4a],
+      #[0x03, 0xbe, 0x04, 0x4a],
+      #[0x03, 0xbe, 0x05, 0x4a],
+      #[0x03, 0xbe, 0x06, 0x4a],
+      #[0x03, 0xbe, 0x07, 0x4a],
+      #[0x03, 0xbe, 0x08, 0x4a],
+      #[0x03, 0xbe, 0x09, 0x4a]
+    )
+    model HcSchedule2 is schedule;
+
+    /** Heating time program 2 03-062, write part 0 (assignment, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbe, 0x00, 0x4a)
+    model HcSchedule2WritePart0 is writePart10;
+
+    /** Heating time program 2 03-062, write part 1 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbe, 0x01, 0x4a)
+    model HcSchedule2WritePart1 is writePart10;
+
+    /** Heating time program 2 03-062, write part 2 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbe, 0x02, 0x4a)
+    model HcSchedule2WritePart2 is writePart10;
+
+    /** Heating time program 2 03-062, write part 3 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbe, 0x03, 0x4a)
+    model HcSchedule2WritePart3 is writePart10;
+
+    /** Heating time program 2 03-062, write part 4 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbe, 0x04, 0x4a)
+    model HcSchedule2WritePart4 is writePart10;
+
+    /** Heating time program 2 03-062, write part 5 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbe, 0x05, 0x4a)
+    model HcSchedule2WritePart5 is writePart10;
+
+    /** Heating time program 2 03-062, write part 6 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbe, 0x06, 0x4a)
+    model HcSchedule2WritePart6 is writePart10;
+
+    /** Heating time program 2 03-062, write part 7 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbe, 0x07, 0x4a)
+    model HcSchedule2WritePart7 is writePart10;
+
+    /** Heating time program 2 03-062, write part 8 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbe, 0x08, 0x4a)
+    model HcSchedule2WritePart8 is writePart10;
+
+    /** Heating time program 2 03-062, write part 9 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbe, 0x09, 0x4a)
+    model HcSchedule2WritePart9 is writePart4;
+
+    /** Heating time program 3 03-063 */
+    @inherit(r22)
+    @ext(0x03, 0xbf, 0x00, 0x4a)
+    @chain(
+      10,
+      #[0x03, 0xbf, 0x01, 0x4a],
+      #[0x03, 0xbf, 0x02, 0x4a],
+      #[0x03, 0xbf, 0x03, 0x4a],
+      #[0x03, 0xbf, 0x04, 0x4a],
+      #[0x03, 0xbf, 0x05, 0x4a],
+      #[0x03, 0xbf, 0x06, 0x4a],
+      #[0x03, 0xbf, 0x07, 0x4a],
+      #[0x03, 0xbf, 0x08, 0x4a],
+      #[0x03, 0xbf, 0x09, 0x4a]
+    )
+    model HcSchedule3 is schedule;
+
+    /** Heating time program 3 03-063, write part 0 (assignment, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbf, 0x00, 0x4a)
+    model HcSchedule3WritePart0 is writePart10;
+
+    /** Heating time program 3 03-063, write part 1 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbf, 0x01, 0x4a)
+    model HcSchedule3WritePart1 is writePart10;
+
+    /** Heating time program 3 03-063, write part 2 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbf, 0x02, 0x4a)
+    model HcSchedule3WritePart2 is writePart10;
+
+    /** Heating time program 3 03-063, write part 3 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbf, 0x03, 0x4a)
+    model HcSchedule3WritePart3 is writePart10;
+
+    /** Heating time program 3 03-063, write part 4 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbf, 0x04, 0x4a)
+    model HcSchedule3WritePart4 is writePart10;
+
+    /** Heating time program 3 03-063, write part 5 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbf, 0x05, 0x4a)
+    model HcSchedule3WritePart5 is writePart10;
+
+    /** Heating time program 3 03-063, write part 6 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbf, 0x06, 0x4a)
+    model HcSchedule3WritePart6 is writePart10;
+
+    /** Heating time program 3 03-063, write part 7 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbf, 0x07, 0x4a)
+    model HcSchedule3WritePart7 is writePart10;
+
+    /** Heating time program 3 03-063, write part 8 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbf, 0x08, 0x4a)
+    model HcSchedule3WritePart8 is writePart10;
+
+    /** Heating time program 3 03-063, write part 9 (day programs, write all parts 0..9 in this order) */
+    @inherit(w)
+    @ext(0x03, 0xbf, 0x09, 0x4a)
+    model HcSchedule3WritePart9 is writePart4;
+
+    /** Room temperature setpoint 01-001 */
+    @inherit(r)
+    @ext(0x01, 0x81, 0x00, 0x4a)
+    model HcRoomTempSetpoint {
+      ...limits<temp10>;
+
+      /** Calculated setpoint for the room temperature */
+      value: temp10;
+    }
+
+    /** Heating circuit flow temperature 00-002 */
+    @inherit(r)
+    @ext(0x00, 0x82, 0x00, 0x4a)
+    model HcFlowTempActual {
+      ...limits<temp10>;
+
+      /** Flow temperature of a heating circuit */
+      value: temp10;
+    }
+
+    /** Heating circuit flow temperature setpoint 01-002 */
+    @inherit(r)
+    @ext(0x01, 0x82, 0x00, 0x4a)
+    model HcFlowTempSetpoint {
+      ...limits<temp10>;
+
+      /** Calculated setpoint for the heating circuit flow temperature */
+      value: temp10;
+    }
+
+    /** Average outside temperature 02-020 */
+    @inherit(r)
+    @ext(0x02, 0x94, 0x00, 0x4a)
+    model HcOutsideTempAverage {
+      ...limits<temp10>;
+
+      /** Calculated average outside temperature */
+      value: temp10;
+    }
+
+    /** Heating circuit control state 02-051 */
+    @inherit(r)
+    @ext(0x02, 0xb3, 0x00, 0x4a)
+    model HcOperatingState {
+      ...limits<SIN>;
+
+      /** Heating circuit control state */
+      @values(Values_HcOperatingState)
+      value: status;
+    }
+
+    /** Room protection temperature 03-000 */
+    @inherit(r)
+    @ext(0x03, 0x80, 0x00, 0x4a)
+    model HcRoomProtectionTemp is readTemp10;
+
+    /** Room protection temperature 03-000 */
+    @inherit(w)
+    @ext(0x03, 0x80, 0x00, 0x4a)
+    model HcRoomProtectionTempWrite is writeTemp10;
+
+    /** Design flow temperature 03-013 */
+    @inherit(r)
+    @ext(0x03, 0x8d, 0x00, 0x4a)
+    model HcDesignFlowTemp {
+      ...limits1<temp2_uch>;
+      value: temp2_uch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Design flow temperature 03-013 */
+    @inherit(w)
+    @ext(0x03, 0x8d, 0x00, 0x4a)
+    model HcDesignFlowTempWrite {
+      value: temp2_uch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Heating limit normal mode 03-021 */
+    @inherit(r)
+    @ext(0x03, 0x95, 0x00, 0x4a)
+    model HcComfortHeatingThresholdTemp is readTemp10;
+
+    /** Heating limit normal mode 03-021 */
+    @inherit(w)
+    @ext(0x03, 0x95, 0x00, 0x4a)
+    model HcComfortHeatingThresholdTempWrite is writeTemp10;
+
+    /** Heating operating mode 03-050 */
+    @inherit(r)
+    @ext(0x03, 0xb2, 0x00, 0x4a)
+    model HcOperatingMode {
+      ...limits<SIN>;
+
+      @values(Values_HcOperatingMode)
+      value: status;
+    }
+
+    /** Heating operating mode 03-050 */
+    @inherit(w)
+    @ext(0x03, 0xb2, 0x00, 0x4a)
+    model HcOperatingModeWrite {
+      @values(Values_HcOperatingMode)
+      value: status;
+    }
+
+    /** Normal room temperature heating 03-051 */
+    @inherit(r)
+    @ext(0x03, 0xb3, 0x00, 0x4a)
+    model HcComfortRoomTempSetpoint is readTemp10;
+
+    /** Normal room temperature heating 03-051 */
+    @inherit(w)
+    @ext(0x03, 0xb3, 0x00, 0x4a)
+    model HcComfortRoomTempSetpointWrite is writeTemp10;
+
+    /** Reduced room temperature heating 03-053 */
+    @inherit(r)
+    @ext(0x03, 0xb5, 0x00, 0x4a)
+    model HcReducedRoomTempSetpoint is readTemp10;
+
+    /** Reduced room temperature heating 03-053 */
+    @inherit(w)
+    @ext(0x03, 0xb5, 0x00, 0x4a)
+    model HcReducedRoomTempSetpointWrite is writeTemp10;
+
+    /** Comfort adjustment 03-058 */
+    @inherit(r)
+    @ext(0x03, 0xba, 0x00, 0x4a)
+    model HcComfortAdjustment is readTemp10;
+
+    /** Comfort adjustment 03-058 */
+    @inherit(w)
+    @ext(0x03, 0xba, 0x00, 0x4a)
+    model HcComfortAdjustmentWrite is writeTemp10;
+
+    /** Manual mode setpoint 07-009 */
+    @inherit(r)
+    @ext(0x07, 0x89, 0x00, 0x4a)
+    model HcManualTempSetpoint is readTemp10;
+
+    /** Manual mode setpoint 07-009 */
+    @inherit(w)
+    @ext(0x07, 0x89, 0x00, 0x4a)
+    model HcManualTempSetpointWrite is writeTemp10;
+
+    /** Heating circuit application type 07-076 */
+    @inherit(r)
+    @ext(0x07, 0xcc, 0x00, 0x4a)
+    model HcApplicationType {
+      ...limits<SIN>;
+
+      @values(Values_HcApplicationType)
+      value: status;
+    }
+
+    /** Heating circuit application type 07-076 */
+    @inherit(w)
+    @ext(0x07, 0xcc, 0x00, 0x4a)
+    model HcApplicationTypeWrite {
+      @values(Values_HcApplicationType)
+      value: status;
+    }
+
+    /** Heating circuit pump 01-020 */
+    @inherit(r)
+    @ext(0x01, 0x94, 0x00, 0x4a)
+    model HcPump {
+      ...limits<SIN>;
+
+      /** Output for a heating circuit pump */
+      @values(Values_OnOff)
+      value: status;
+    }
+
+    /** Mixer 01-021 */
+    @inherit(r)
+    @ext(0x01, 0x95, 0x00, 0x4a)
+    model HcMixer {
+      ...limits1<SCH>;
+
+      /** Output for a heating circuit mixing valve */
       @unit("%")
-      status: range;
+      value: SCH;
     }
+
+    /** Heating circuit holidays 03-071 */
+    @inherit(r22)
+    @ext(0x03, 0xc7, 0x00, 0x4a)
+    @chain(10, #[0x03, 0xc7, 0x01, 0x4a], #[0x03, 0xc7, 0x02, 0x4a])
+    model HcHoliday is holidays;
+
+    /** Heating circuit holidays 03-071 period 1 (write) */
+    @inherit(w)
+    @ext(0x03, 0xc7, 0x00, 0x4a)
+    model HcHoliday1Write is holiday;
+
+    /** Heating circuit holidays 03-071 period 2 (write) */
+    @inherit(w)
+    @ext(0x03, 0xc7, 0x01, 0x4a)
+    model HcHoliday2Write is holiday;
+
+    /** Heating circuit holidays 03-071 period 3 (write) */
+    @inherit(w)
+    @ext(0x03, 0xc7, 0x02, 0x4a)
+    model HcHoliday3Write is holiday;
   }
-  namespace Wm_ping {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21)
-    model r {}
-
-    /** Heizleistung Heizbetrieb 02-040 */
+  @condition(Globals.GlobalAccessLevel.value, "'expert'")
+  namespace Hk.expertlevel {
+    /** Flow temperature base point heating 03-001 */
     @inherit(r)
-    @ext(0x2, 0xa8, 0, 0x50)
-    model Leistung_heizung {
-      parameters: parameter1_10;
+    @ext(0x03, 0x81, 0x00, 0x4a)
+    model HcTempFlowBasePoint is readTemp10;
 
-      /** Berechnete Gesamtheizleistung */
-      @unit("kW")
-      @divisor(10)
-      temp: SIN;
-    }
+    /** Flow temperature base point heating 03-001 */
+    @inherit(w)
+    @ext(0x03, 0x81, 0x00, 0x4a)
+    model HcTempFlowBasePointWrite is writeTemp10;
 
-    /** Heizleistung Warmwasser 02-041 */
+    /** Heating limit reduced mode 03-002 */
     @inherit(r)
-    @ext(0x2, 0xa9, 0, 0x50)
-    model Leistung_ww {
-      parameters: parameter1_10;
+    @ext(0x03, 0x82, 0x00, 0x4a)
+    model HcHeatingThresholdTempReduced is readTemp10;
 
-      /** Berechnete Gesamt Warmwasser Ladeleistung */
-      @unit("kW")
-      @divisor(10)
-      temp: SIN;
-    }
+    /** Heating limit reduced mode 03-002 */
+    @inherit(w)
+    @ext(0x03, 0x82, 0x00, 0x4a)
+    model HcHeatingThresholdTempReducedWrite is writeTemp10;
 
-    /** Status Wärmemanager 02-054 */
+    /** Start optimization lead time 03-006 */
     @inherit(r)
-    @ext(0x2, 0xb6, 0, 0x50)
-    model Status {
-      parameters: parameter1;
-
-      /** Zustand Wärmemanagerfunktion */
-      @values(Values_status_31)
-      status: status;
-    }
-
-    /** Uhrzeit 02-072 */
-    @inherit(r)
-    @ext(0x2, 0xc8, 0, 0x50)
-    model Time {
-      parameters: parameter_time;
-
-      /** Uhrzeit */
-      time: MIN;
-    }
-
-    /** Wochentag 02-073 */
-    @inherit(r)
-    @ext(0x2, 0xc9, 0, 0x50)
-    model Wd {
-      parameters: parameter_wd;
-
-      /** Wochentag */
-      day: BDY;
-    }
-
-    /** Anlagetemperatur 00-107 (00-096) */
-    @inherit(r)
-    @ext(0, 0xe, 0, 0x50)
-    model Anlage_temp {
-      parameters: parameter_temp10;
-
-      /** Anlagen Vorlauftemperatur für Heizbetrieb (Verteiler) */
-      temp: temp10;
-    }
-  }
-  namespace Wm_stat {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x7a)
-    model r {}
-
-    /** Puffertemperatur oben 00-015 */
-    @inherit(r)
-    @ext(0x80, 0, 0x10)
-    model Puffer_temp_oben {
-      parameters: parameter_temp10;
-
-      /** Obere Heizungspuffer Temperatur (Einschalttemperatur) */
-      temp: temp10;
-    }
-
-    /** Anlage Sollwert Warmwasserbetrieb 01-097 */
-    @inherit(r)
-    @ext(0x81, 0, 0x10)
-    model Anlage_solltemp_ww {
-      parameters: parameter_temp1;
-
-      /** Berechneter Sollwert für die Anlagenvorlauftemperatur Warmwasser Ladebetrieb */
-      temp: temp1;
-    }
-
-    /** Anlagetemperatur 00-107 */
-    @inherit(r)
-    @ext(0x82, 0, 0x10)
-    model Anlage_temp {
-      parameters: parameter_temp10;
-
-      /** Anlagen Vorlauftemperatur für Heizbetrieb (Verteiler) */
-      temp: temp10;
-    }
-
-    /** Anlagetemperatur Sollwert 01-107 */
-    @inherit(r)
-    @ext(0x83, 0, 0x10)
-    model Anlage_solltemp_heizung {
-      parameters: parameter_temp10;
-
-      /** Berechneter Sollwert für die Anlagenvorlauftemperatur Heizbetrieb */
-      temp: temp10;
-    }
-
-    /** Heizleistung Heizbetrieb 02-040 */
-    @inherit(r)
-    @ext(0x84, 0, 0x10)
-    model Leistung_heizung {
-      parameters: parameter1_10;
-
-      /** Berechnete Gesamtheizleistung */
-      @unit("kW")
-      @divisor(10)
-      temp: SIN;
-    }
-
-    /** Heizleistung Warmwasser 02-041 */
-    @inherit(r)
-    @ext(0x85, 0, 0x10)
-    model Leistung_ww {
-      parameters: parameter1_10;
-
-      /** Berechnete Gesamt Warmwasser Ladeleistung */
-      @unit("kW")
-      @divisor(10)
-      temp: SIN;
-    }
-
-    /** Status Wärmemanager 02-054 */
-    @inherit(r)
-    @ext(0x86, 0, 0x10)
-    model Status {
-      parameters: parameter1;
-
-      /** Zustand Wärmemanagerfunktion */
-      @values(Values_status_32)
-      status: status;
-    }
-  }
-  namespace Wm_param1 {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x66)
-    model r {}
-  }
-  @condition(Globals.Parameter_level.status, "'User Level'")
-  namespace Wm_param1.userlevel {
-    /** Betriebswahl Wärmemanager 06-015 */
-    @inherit(r)
-    @ext(0x80, 0, 0)
-    model Betriebswahl {
-      parameters: parameter1;
-
-      @values(Values_status_33)
-      status: status;
-    }
-
-    /** Solltemperatur Handbetrieb 06-016 */
-    @inherit(r)
-    @ext(0x80, 0, 0x10)
-    model Hand_temp_soll {
-      parameters: parameter1;
-
-      /** Sollwert für die Wärmeerzeuger Vorlauftemperatur im Handbetrieb. */
-      temp: temp10;
-    }
-
-    /** Applikationstyp Wärmemanager 06-076 */
-    @inherit(r)
-    @ext(0x80, 0, 0x20)
-    model Applikationstyp {
-      parameters: parameter1;
-
-      /** Damit kann ein vordefinierter Parametersatz für die Wärmepumpenfunktion geladen werden */
-      @values(Values_status_34)
-      status: status;
-    }
-  }
-  namespace Wm_param2 {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x66)
-    model r {}
-  }
-  @condition(Globals.Parameter_level.status, "'Expert Level'")
-  namespace Wm_param2.expertlevel {
-    /** Maximale Warmwasser Ladeleistung System 06-000 */
-    @inherit(r)
-    @ext(0x80, 0, 0x10)
-    model Max_ww_ladeleistung {
-      parameters: parameter1_10;
-
-      @unit("kW")
-      @divisor(10)
-      temp: SIN;
-    }
-
-    /** Maximale Heizleistung System 06-001 */
-    @inherit(r)
-    @ext(0x81, 0, 0x10)
-    model Max_heizleistung {
-      parameters: parameter1_10;
-
-      @unit("kW")
-      @divisor(10)
-      temp: SIN;
-    }
-
-    /** Maximale Kühlleistung System 06-002 */
-    @inherit(r)
-    @ext(0x82, 0, 0x10)
-    model Max_kuehlleistung {
-      parameters: parameter1_10;
-
-      @unit("kW")
-      @divisor(10)
-      temp: SIN;
-    }
-
-    /** Pufferfunktion 06-003 */
-    @inherit(r)
-    @ext(0x83, 0, 0x10)
-    model Pufferfunktion {
-      parameters: parameter1;
-
-      @values(Values_status_35)
-      status: status;
-    }
-
-    /** Überhöhung Wärmeerzeuger Sollwert 06-004 */
-    @inherit(r)
-    @ext(0x84, 0, 0x10)
-    model Ueberhoehung_we_sollwert {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Sollwertoffset Anschaltfühler Puffer mitte 06-005 */
-    @inherit(r)
-    @ext(0x85, 0, 0x10)
-    model Sollwertoffset_fuehler_puffer_mitte {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Puffer Minimaltemperatur 06-006 */
-    @inherit(r)
-    @ext(0x86, 0, 0x10)
-    model Temp_puffer_min {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Proportionalbereich Wärmemanager 06-010 */
-    @inherit(r)
-    @ext(0x87, 0, 0x10)
-    model Proportionalbereich_wm {
-      parameters: parameter1_10;
-
-      @unit("K")
-      @divisor(10)
-      temp: SIN;
-    }
-
-    /** Nachstellzeit Wärmemanager 06-011 */
-    @inherit(r)
-    @ext(0x88, 0, 0x10)
-    model Nachstellzeit_wm {
-      parameters: parameter1_10;
+    @ext(0x03, 0x86, 0x00, 0x4a)
+    model HcStartOptimizationHoldTime {
+      ...limits<SIN>;
 
       @unit("min")
       @divisor(10)
-      time: SIN;
+      value: UIN;
     }
 
-    /** Vorhaltezeit Wärmemanager 06-012 */
-    @inherit(r)
-    @ext(0x89, 0, 0x10)
-    model Vorhaltezeit_wm {
-      parameters: parameter1_10;
+    /** Start optimization lead time 03-006 */
+    @inherit(w)
+    @ext(0x03, 0x86, 0x00, 0x4a)
+    model HcStartOptimizationHoldTimeWrite is writeMinutes10;
 
-      @unit("min")
+    /** Room temperature compensation 03-007 */
+    @inherit(r)
+    @ext(0x03, 0x87, 0x00, 0x4a)
+    model HcTempRoomCompensation {
+      ...limits<SIN>;
+
       @divisor(10)
-      time: SIN;
+      value: UIN;
     }
 
-    /** Reduktion Anlagevorlauf Sollwert bei Störung 06-013 */
-    @inherit(r)
-    @ext(0x8a, 0, 0x10)
-    model Reduktion_anlagevl_sollwert_stoerung {
-      parameters: parameter1_10;
-
-      @unit("K")
+    /** Room temperature compensation 03-007 */
+    @inherit(w)
+    @ext(0x03, 0x87, 0x00, 0x4a)
+    model HcTempRoomCompensationWrite {
       @divisor(10)
-      temp: SIN;
+      value: UIN;
     }
 
-    /** Betriebswahl Wärmemanager 06-015 */
+    /** Design outside temperature heating 03-012 */
     @inherit(r)
-    @ext(0x8b, 0, 0x10)
-    model Betriebswahl {
-      parameters: parameter1;
-
-      @values(Values_status_36)
-      status: status;
+    @ext(0x03, 0x8c, 0x00, 0x4a)
+    model HcTempOutsideTempDesign {
+      ...limits1<temp1_sch>;
+      value: temp1_sch;
+      @maxLength(1) ign: IGN;
     }
 
-    /** Solltemperatur Handbetrieb 06-016 */
-    @inherit(r)
-    @ext(0x8c, 0, 0x10)
-    model Hand_temp_soll {
-      parameters: parameter1;
-      temp: temp10;
+    /** Design outside temperature heating 03-012 */
+    @inherit(w)
+    @ext(0x03, 0x8c, 0x00, 0x4a)
+    model HcTempOutsideTempDesignWrite {
+      value: temp1_sch;
+      @maxLength(1) ign: IGN;
     }
 
-    /** Maximale Sollwertsteigung Heizbetrieb 06-017 */
+    /** Time constant for the average outside temperature 03-020 */
     @inherit(r)
-    @ext(0x8d, 0, 0x10)
-    model Max_sollwertsteigung_hz {
-      parameters: parameter1_10;
-
-      @unit("K/min")
-      @divisor(10)
-      value: SIN;
-    }
-
-    /** Maximale Sollwertsteigung Warmwasserbetrieb 06-018 */
-    @inherit(r)
-    @ext(0x8e, 0, 0x10)
-    model Max_sollwertsteigung_ww {
-      parameters: parameter1_10;
-
-      @unit("K/min")
-      @divisor(10)
-      value: SIN;
-    }
-
-    /** Sequenzwechselzeit 06-020 */
-    @inherit(r)
-    @ext(0x8f, 0, 0x10)
-    model Sequenzwechselzeit {
-      parameters: parameter1;
-
-      @values(Values_status_37)
-      status: status;
-    }
-
-    /** Puffer Solltemperatur für Energiezwang 06-025 */
-    @inherit(r)
-    @ext(0x90, 0, 0x10)
-    model Temp_puffer_soll_ez {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Puffer Maximaltemperatur 06-026 */
-    @inherit(r)
-    @ext(0x91, 0, 0x10)
-    model Temp_puffer_max {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Puffer Solltemperatur bei Sonderfreigabe 06-027 */
-    @inherit(r)
-    @ext(0x92, 0, 0x10)
-    model Temp_puffer_soll_sonder {
-      parameters: parameter_temp10;
-      temp: temp10;
-    }
-
-    /** Nachlaufzeit Sonderfreigabe 06-028 */
-    @inherit(r)
-    @ext(0x93, 0, 0x10)
-    model Nachlaufzeit_sonder {
-      parameters: parameter1;
+    @ext(0x03, 0x94, 0x00, 0x4a)
+    model HcTimeConstantOutsideTempAverage {
+      ...limits<SIN>;
 
       @unit("h")
-      time: SIN;
+      value: UIN;
     }
 
-    /** Applikationstyp Wärmemanager 06-076 */
-    @inherit(r)
-    @ext(0x94, 0, 0x10)
-    model Applikationstyp {
-      parameters: parameter1;
-
-      @values(Values_status_38)
-      status: status;
+    /** Time constant for the average outside temperature 03-020 */
+    @inherit(w)
+    @ext(0x03, 0x94, 0x00, 0x4a)
+    model HcTimeConstantOutsideTempAverageWrite {
+      @unit("h")
+      value: UIN;
     }
 
-    /** Warmwasser Maximaltemperatur Solarladung 08-059 */
+    /** Outside temperature frost limit 03-023 */
     @inherit(r)
-    @ext(0x95, 0, 0x10)
-    model Temp_max_ww_solar {
-      parameters: parameter_temp10;
-      temp: temp10;
+    @ext(0x03, 0x97, 0x00, 0x4a)
+    model HcTempOutsideTempFrostThresholdTemp is readTemp10;
+
+    /** Outside temperature frost limit 03-023 */
+    @inherit(w)
+    @ext(0x03, 0x97, 0x00, 0x4a)
+    model HcTempOutsideTempFrostThresholdTempWrite is writeTemp10;
+
+    /** Time constant for R 03-024 */
+    @inherit(r)
+    @ext(0x03, 0x98, 0x00, 0x4a)
+    model HcTimeConstant is readNumber;
+
+    /** Time constant for R 03-024 */
+    @inherit(w)
+    @ext(0x03, 0x98, 0x00, 0x4a)
+    model HcTimeConstantWrite {
+      value: UIN;
     }
 
-    /** Sollwertreduktion bei Solar aktiv 08-072 */
+    /** Deviation forced heating 03-025 */
     @inherit(r)
-    @ext(0x96, 0, 0x10)
-    model Sollwertreduktion_solar {
-      parameters: parameter1;
-
-      @unit("K")
-      temp: SIN;
+    @ext(0x03, 0x99, 0x00, 0x4a)
+    model HcDeviationHeatingOn {
+      ...limits1<temp10K_sch>;
+      value: temp10K_sch;
+      @maxLength(1) ign: IGN;
     }
 
-    /** Solarleistung Sollwertreduktion 08-073 */
-    @inherit(r)
-    @ext(0x97, 0, 0x10)
-    model Solarleistung_sollwertreduktion {
-      parameters: parameter1_10;
+    /** Deviation forced heating 03-025 */
+    @inherit(w)
+    @ext(0x03, 0x99, 0x00, 0x4a)
+    model HcDeviationHeatingOnWrite {
+      value: temp10K_sch;
+      @maxLength(1) ign: IGN;
+    }
 
+    /** Deviation heating off 03-026 */
+    @inherit(r)
+    @ext(0x03, 0x9a, 0x00, 0x4a)
+    model HcDeviationHeatingOff {
+      ...limits1<temp10K_sch>;
+      value: temp10K_sch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Deviation heating off 03-026 */
+    @inherit(w)
+    @ext(0x03, 0x9a, 0x00, 0x4a)
+    model HcDeviationHeatingOffWrite {
+      value: temp10K_sch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Room controller integral time 03-030 */
+    @inherit(r)
+    @ext(0x03, 0x9e, 0x00, 0x4a)
+    model HcIntegralTimeRoomController {
+      ...limits<SIN>;
+
+      @divisor(10)
+      value: UIN;
+    }
+
+    /** Room controller integral time 03-030 */
+    @inherit(w)
+    @ext(0x03, 0x9e, 0x00, 0x4a)
+    model HcIntegralTimeRoomControllerWrite {
+      @divisor(10)
+      value: UIN;
+    }
+
+    /** Remote control present 03-091 */
+    @inherit(r)
+    @ext(0x03, 0xdb, 0x00, 0x4a)
+    model HcRemoteControl is readStatus;
+
+    /** Remote control present 03-091 */
+    @inherit(w)
+    @ext(0x03, 0xdb, 0x00, 0x4a)
+    model HcRemoteControlWrite is writeStatus;
+
+    /** Holiday zone assignment 03-092 */
+    @inherit(r)
+    @ext(0x03, 0xdc, 0x00, 0x4a)
+    model HcZoneHoliday {
+      ...limits<SIN>;
+
+      /** Use the local holiday program or that of an existing heating circuit */
+      value: status;
+    }
+
+    /** Holiday zone assignment 03-092 */
+    @inherit(w)
+    @ext(0x03, 0xdc, 0x00, 0x4a)
+    model HcZoneHolidayWrite {
+      /** Use the local holiday program or that of an existing heating circuit */
+      value: status;
+    }
+
+    /** Timer zone assignment 03-093 */
+    @inherit(r)
+    @ext(0x03, 0xdd, 0x00, 0x4a)
+    model HcZoneTimer {
+      ...limits<SIN>;
+
+      /** Use the local timer functions or those of an existing heating circuit */
+      value: status;
+    }
+
+    /** Timer zone assignment 03-093 */
+    @inherit(w)
+    @ext(0x03, 0xdd, 0x00, 0x4a)
+    model HcZoneTimerWrite {
+      /** Use the local timer functions or those of an existing heating circuit */
+      value: status;
+    }
+
+    /** Operating mode zone assignment 03-094 */
+    @inherit(r)
+    @ext(0x03, 0xde, 0x00, 0x4a)
+    model HcZoneOperatingMode {
+      ...limits<SIN>;
+
+      /** Use the local operating mode or that of an existing heating circuit */
+      value: status;
+    }
+
+    /** Operating mode zone assignment 03-094 */
+    @inherit(w)
+    @ext(0x03, 0xde, 0x00, 0x4a)
+    model HcZoneOperatingModeWrite {
+      /** Use the local operating mode or that of an existing heating circuit */
+      value: status;
+    }
+
+    /** Time program zone assignment 03-095 */
+    @inherit(r)
+    @ext(0x03, 0xdf, 0x00, 0x4a)
+    model HcZoneProgram {
+      ...limits<SIN>;
+
+      /** Use the local time program or that of an existing heating circuit */
+      value: status;
+    }
+
+    /** Time program zone assignment 03-095 */
+    @inherit(w)
+    @ext(0x03, 0xdf, 0x00, 0x4a)
+    model HcZoneProgramWrite {
+      /** Use the local time program or that of an existing heating circuit */
+      value: status;
+    }
+
+    /** Temperature zone assignment 03-096 */
+    @inherit(r)
+    @ext(0x03, 0xe0, 0x00, 0x4a)
+    model HcZoneTemp is readStatus;
+
+    /** Temperature zone assignment 03-096 */
+    @inherit(w)
+    @ext(0x03, 0xe0, 0x00, 0x4a)
+    model HcZoneTempWrite is writeStatus;
+
+    /** Minimum system temperature 03-110 */
+    @inherit(r)
+    @ext(0x03, 0xee, 0x00, 0x4a)
+    model HcTempSystemFlowMin is readTemp10;
+
+    /** Minimum system temperature 03-110 */
+    @inherit(w)
+    @ext(0x03, 0xee, 0x00, 0x4a)
+    model HcTempSystemFlowMinWrite is writeTemp10;
+
+    /** System temperature switch-off differential 03-111 */
+    @inherit(r)
+    @ext(0x03, 0xef, 0x00, 0x4a)
+    model HcShutdownDifferentialTemp is readTemp10;
+
+    /** System temperature switch-off differential 03-111 */
+    @inherit(w)
+    @ext(0x03, 0xef, 0x00, 0x4a)
+    model HcShutdownDifferentialTempWrite is writeTemp10;
+
+    /** Mixer control proportional band 07-000 */
+    @inherit(r)
+    @ext(0x07, 0x80, 0x00, 0x4a)
+    model HcProportionalBandMixer is readTemp10;
+
+    /** Mixer control proportional band 07-000 */
+    @inherit(w)
+    @ext(0x07, 0x80, 0x00, 0x4a)
+    model HcProportionalBandMixerWrite is writeTemp10;
+
+    /** Heat generator flow setpoint increase 07-001 */
+    @inherit(r)
+    @ext(0x07, 0x81, 0x00, 0x4a)
+    model HcEhpFlowSetpointOffset is readTemp10;
+
+    /** Heat generator flow setpoint increase 07-001 */
+    @inherit(w)
+    @ext(0x07, 0x81, 0x00, 0x4a)
+    model HcEhpFlowSetpointOffsetWrite is writeTemp10;
+
+    /** Minimum flow temperature 07-002 */
+    @inherit(r)
+    @ext(0x07, 0x82, 0x00, 0x4a)
+    model HcTempFlowMin is readTemp10;
+
+    /** Minimum flow temperature 07-002 */
+    @inherit(w)
+    @ext(0x07, 0x82, 0x00, 0x4a)
+    model HcTempFlowMinWrite is writeTemp10;
+
+    /** Heating circuit pump overrun 07-003 */
+    @inherit(r)
+    @ext(0x07, 0x83, 0x00, 0x4a)
+    model HcOverrunTimePump {
+      ...limits<temp10>;
+
+      @unit("min")
+      @divisor(10)
+      value: UIN;
+    }
+
+    /** Heating circuit pump overrun 07-003 */
+    @inherit(w)
+    @ext(0x07, 0x83, 0x00, 0x4a)
+    model HcOverrunTimePumpWrite is writeMinutes10;
+
+    /** Heating circuit type 07-005 */
+    @inherit(r)
+    @ext(0x07, 0x85, 0x00, 0x4a)
+    model HcType {
+      ...limits<SIN>;
+
+      @values(Values_HcType)
+      value: status;
+    }
+
+    /** Heating circuit type 07-005 */
+    @inherit(w)
+    @ext(0x07, 0x85, 0x00, 0x4a)
+    model HcTypeWrite {
+      @values(Values_HcType)
+      value: status;
+    }
+
+    /** Maximum flow temperature 07-008 */
+    @inherit(r)
+    @ext(0x07, 0x88, 0x00, 0x4a)
+    model HcTempFlowMax is readTemp10;
+
+    /** Maximum flow temperature 07-008 */
+    @inherit(w)
+    @ext(0x07, 0x88, 0x00, 0x4a)
+    model HcTempFlowMaxWrite is writeTemp10;
+
+    /** Heating circuit increase low tariff 07-031 */
+    @inherit(r)
+    @ext(0x07, 0x9f, 0x00, 0x4a)
+    model HcOffsetLowTariff {
+      ...limits1<temp2K_uch>;
+      value: temp2K_uch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Heating circuit increase low tariff 07-031 */
+    @inherit(w)
+    @ext(0x07, 0x9f, 0x00, 0x4a)
+    model HcOffsetLowTariffWrite {
+      value: temp2K_uch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Forced energy number 07-034 */
+    @inherit(r)
+    @ext(0x07, 0xa2, 0x00, 0x4a)
+    model HcForcedEnergyNumber {
+      ...limits<SIN>;
+
+      @values(Values_ForcedEnergyNumber)
+      value: status;
+    }
+
+    /** Forced energy number 07-034 */
+    @inherit(w)
+    @ext(0x07, 0xa2, 0x00, 0x4a)
+    model HcForcedEnergyNumberWrite {
+      @values(Values_ForcedEnergyNumber)
+      value: status;
+    }
+
+    /** Mixer neutral zone 07-041 */
+    @inherit(r)
+    @ext(0x07, 0xa9, 0x00, 0x4a)
+    model HcMixerNeutralZone {
+      ...limits1<temp10K_uch>;
+      value: temp10K_uch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Mixer neutral zone 07-041 */
+    @inherit(w)
+    @ext(0x07, 0xa9, 0x00, 0x4a)
+    model HcMixerNeutralZoneWrite {
+      value: temp10K_uch;
+      @maxLength(1) ign: IGN;
+    }
+  }
+  /** Heat manager */
+  namespace Wm {
+    /** default *r */
+    @zz(0x15)
+    @base(0x06, 0x21)
+    model r {}
+
+    /** default *w */
+    @write
+    @zz(0x10)
+    @base(0x06, 0x23)
+    model w {}
+
+    /** Buffer temperature top 00-015 */
+    @inherit(r)
+    @ext(0x00, 0x8f, 0x00, 0x50)
+    model HmBufferTempTop {
+      ...limits<temp10>;
+
+      /** Upper heating buffer temperature (switch-on temperature) */
+      value: temp10;
+    }
+
+    /** System setpoint hot water 01-097 */
+    @inherit(r)
+    @ext(0x01, 0xe1, 0x00, 0x50)
+    model HmHwSystemFlowTempSetpoint {
+      ...limits1<temp1_sch>;
+
+      /** Calculated setpoint for the system flow temperature in hot water charging */
+      value: temp1_sch;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** System temperature 00-107 */
+    @inherit(r)
+    @ext(0x00, 0xeb, 0x00, 0x50)
+    model HmSystemFlowTemp {
+      ...limits<temp10>;
+
+      /** System flow temperature for heating (manifold) */
+      value: temp10;
+    }
+
+    /** System temperature setpoint 01-107 */
+    @inherit(r)
+    @ext(0x01, 0xeb, 0x00, 0x50)
+    model HmSystemFlowTempSetpoint {
+      ...limits<temp10>;
+
+      /** Calculated setpoint for the system flow temperature in heating */
+      value: temp10;
+    }
+
+    /** Heating power heating 02-040 */
+    @inherit(r)
+    @ext(0x02, 0xa8, 0x00, 0x50)
+    model HmHeatingOutput {
+      ...limits<num10>;
+
+      /** Calculated total heating power */
       @unit("kW")
       @divisor(10)
       value: SIN;
     }
 
-    /** Warmwasser Minimaltemperatur bei Solar aktiv 08-079 */
+    /** Heating power hot water 02-041 */
     @inherit(r)
-    @ext(0x98, 0, 0x10)
-    model Temp_min_ww_solar {
-      parameters: parameter_temp10;
-      temp: temp10;
+    @ext(0x02, 0xa9, 0x00, 0x50)
+    model HmHwOutput {
+      ...limits<num10>;
+
+      /** Calculated total hot water charging power */
+      @unit("kW")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Heat manager state 02-054 */
+    @inherit(r)
+    @ext(0x02, 0xb6, 0x00, 0x50)
+    model HmOperatingState {
+      ...limits<SIN>;
+
+      /** Heat manager state */
+      @values(Values_HmOperatingState)
+      value: status;
+    }
+
+    /** Heat manager operating mode 06-015 */
+    @inherit(r)
+    @ext(0x06, 0x8f, 0x00, 0x50)
+    model HmOperatingMode {
+      ...limits<SIN>;
+
+      @values(Values_HmOperatingMode)
+      value: status;
+    }
+
+    /** Heat manager operating mode 06-015 */
+    @inherit(w)
+    @ext(0x06, 0x8f, 0x00, 0x50)
+    model HmOperatingModeWrite {
+      @values(Values_HmOperatingMode)
+      value: status;
+    }
+
+    /** Manual mode setpoint 06-016 */
+    @inherit(r)
+    @ext(0x06, 0x90, 0x00, 0x50)
+    model HmManualModeTempSetpoint {
+      ...limits1<temp1_sch>;
+
+      /** Setpoint for the heat generator flow temperature in manual mode. */
+      value: temp1_sch;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Manual mode setpoint 06-016 */
+    @inherit(w)
+    @ext(0x06, 0x90, 0x00, 0x50)
+    model HmManualModeTempSetpointWrite {
+      /** Setpoint for the heat generator flow temperature in manual mode. */
+      value: temp1_sch;
+
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Heat manager application type 06-076 */
+    @inherit(r)
+    @ext(0x06, 0xcc, 0x00, 0x50)
+    model HmApplicationType {
+      ...limits<SIN>;
+
+      /** Loads a predefined parameter set for the heat pump function */
+      @values(Values_HmApplicationType)
+      value: status;
+    }
+
+    /** Heat manager application type 06-076 */
+    @inherit(w)
+    @ext(0x06, 0xcc, 0x00, 0x50)
+    model HmApplicationTypeWrite {
+      /** Loads a predefined parameter set for the heat pump function */
+      @values(Values_HmApplicationType)
+      value: status;
     }
   }
-  namespace Wm_relais2 {
+  @condition(Globals.GlobalAccessLevel.value, "'expert'")
+  namespace Wm.expertlevel {
+    /** Maximum system hot water charging power 06-000 */
+    @inherit(r)
+    @ext(0x06, 0x80, 0x00, 0x50)
+    model HmHwMaxOutput is readPower10;
+
+    /** Maximum system hot water charging power 06-000 */
+    @inherit(w)
+    @ext(0x06, 0x80, 0x00, 0x50)
+    model HmHwMaxOutputWrite is writePower10;
+
+    /** Maximum system heating power 06-001 */
+    @inherit(r)
+    @ext(0x06, 0x81, 0x00, 0x50)
+    model HmMaxOutput is readPower10;
+
+    /** Maximum system heating power 06-001 */
+    @inherit(w)
+    @ext(0x06, 0x81, 0x00, 0x50)
+    model HmMaxOutputWrite is writePower10;
+
+    /** Maximum system cooling power 06-002 */
+    @inherit(r)
+    @ext(0x06, 0x82, 0x00, 0x50)
+    model HmMaxCooling is readPower10;
+
+    /** Maximum system cooling power 06-002 */
+    @inherit(w)
+    @ext(0x06, 0x82, 0x00, 0x50)
+    model HmMaxCoolingWrite is writePower10;
+
+    /** Buffer function 06-003 */
+    @inherit(r)
+    @ext(0x06, 0x83, 0x00, 0x50)
+    model HmBuffer {
+      ...limits<SIN>;
+
+      @values(Values_HmBuffer)
+      value: status;
+    }
+
+    /** Buffer function 06-003 */
+    @inherit(w)
+    @ext(0x06, 0x83, 0x00, 0x50)
+    model HmBufferWrite {
+      @values(Values_HmBuffer)
+      value: status;
+    }
+
+    /** Heat generator setpoint increase 06-004 */
+    @inherit(r)
+    @ext(0x06, 0x84, 0x00, 0x50)
+    model HmEhpOffsetSetpoint is readTemp10;
+
+    /** Heat generator setpoint increase 06-004 */
+    @inherit(w)
+    @ext(0x06, 0x84, 0x00, 0x50)
+    model HmEhpOffsetSetpointWrite is writeTemp10;
+
+    /** Setpoint offset switch-on sensor buffer middle 06-005 */
+    @inherit(r)
+    @ext(0x06, 0x85, 0x00, 0x50)
+    model HmSetpointSensorBufferMiddle is readTemp10;
+
+    /** Setpoint offset switch-on sensor buffer middle 06-005 */
+    @inherit(w)
+    @ext(0x06, 0x85, 0x00, 0x50)
+    model HmSetpointSensorBufferMiddleWrite is writeTemp10;
+
+    /** Buffer minimum temperature 06-006 */
+    @inherit(r)
+    @ext(0x06, 0x86, 0x00, 0x50)
+    model HmTempBufferMin is readTemp10;
+
+    /** Buffer minimum temperature 06-006 */
+    @inherit(w)
+    @ext(0x06, 0x86, 0x00, 0x50)
+    model HmTempBufferMinWrite is writeTemp10;
+
+    /** Heat manager proportional band 06-010 */
+    @inherit(r)
+    @ext(0x06, 0x8a, 0x00, 0x50)
+    model HmProportionalBand {
+      ...limits<num10>;
+
+      @unit("K")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Heat manager proportional band 06-010 */
+    @inherit(w)
+    @ext(0x06, 0x8a, 0x00, 0x50)
+    model HmProportionalBandWrite is writeTemp10K;
+
+    /** Heat manager integral time 06-011 */
+    @inherit(r)
+    @ext(0x06, 0x8b, 0x00, 0x50)
+    model HmIntegralTime {
+      ...limits<num10>;
+
+      @unit("min")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Heat manager integral time 06-011 */
+    @inherit(w)
+    @ext(0x06, 0x8b, 0x00, 0x50)
+    model HmIntegralTimeWrite {
+      @unit("min")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Heat manager derivative time 06-012 */
+    @inherit(r)
+    @ext(0x06, 0x8c, 0x00, 0x50)
+    model HmHoldTime {
+      ...limits<num10>;
+
+      @unit("min")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** Heat manager derivative time 06-012 */
+    @inherit(w)
+    @ext(0x06, 0x8c, 0x00, 0x50)
+    model HmHoldTimeWrite {
+      @unit("min")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** System flow setpoint reduction on fault 06-013 */
+    @inherit(r)
+    @ext(0x06, 0x8d, 0x00, 0x50)
+    model HmReductionSystemFlowSetpointError {
+      ...limits<num10>;
+
+      @unit("K")
+      @divisor(10)
+      value: SIN;
+    }
+
+    /** System flow setpoint reduction on fault 06-013 */
+    @inherit(w)
+    @ext(0x06, 0x8d, 0x00, 0x50)
+    model HmReductionSystemFlowSetpointErrorWrite is writeTemp10K;
+
+    /** Maximum setpoint slope heating 06-017 */
+    @inherit(r)
+    @ext(0x06, 0x91, 0x00, 0x50)
+    model HmMaxSetpointHeating {
+      ...limits1<gradient10_uch>;
+      value: gradient10_uch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Maximum setpoint slope heating 06-017 */
+    @inherit(w)
+    @ext(0x06, 0x91, 0x00, 0x50)
+    model HmMaxSetpointHeatingWrite {
+      value: gradient10_uch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Maximum setpoint slope hot water 06-018 */
+    @inherit(r)
+    @ext(0x06, 0x92, 0x00, 0x50)
+    model HmHwMaxSetpoint {
+      ...limits1<gradient10_uch>;
+      value: gradient10_uch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Maximum setpoint slope hot water 06-018 */
+    @inherit(w)
+    @ext(0x06, 0x92, 0x00, 0x50)
+    model HmHwMaxSetpointWrite {
+      value: gradient10_uch;
+      @maxLength(1) ign: IGN;
+    }
+
+    /** Sequence change time 06-020 */
+    @inherit(r)
+    @ext(0x06, 0x94, 0x00, 0x50)
+    model HmSequenceChangeTime {
+      ...limits<SIN>;
+
+      @values(Values_HmSequenceChangeTime)
+      value: status;
+    }
+
+    /** Sequence change time 06-020 */
+    @inherit(w)
+    @ext(0x06, 0x94, 0x00, 0x50)
+    model HmSequenceChangeTimeWrite {
+      @values(Values_HmSequenceChangeTime)
+      value: status;
+    }
+
+    /** Buffer setpoint for forced energy 06-025 */
+    @inherit(r)
+    @ext(0x06, 0x99, 0x00, 0x50)
+    model HmTempBufferSetpointEnergyConstraint is readTemp10;
+
+    /** Buffer setpoint for forced energy 06-025 */
+    @inherit(w)
+    @ext(0x06, 0x99, 0x00, 0x50)
+    model HmTempBufferSetpointEnergyConstraintWrite is writeTemp10;
+
+    /** Buffer maximum temperature 06-026 */
+    @inherit(r)
+    @ext(0x06, 0x9a, 0x00, 0x50)
+    model HmTempBufferMax is readTemp10;
+
+    /** Buffer maximum temperature 06-026 */
+    @inherit(w)
+    @ext(0x06, 0x9a, 0x00, 0x50)
+    model HmTempBufferMaxWrite is writeTemp10;
+
+    /** Buffer setpoint for special enable 06-027 */
+    @inherit(r)
+    @ext(0x06, 0x9b, 0x00, 0x50)
+    model HmTempBufferSetpointSpecial is readTemp10;
+
+    /** Buffer setpoint for special enable 06-027 */
+    @inherit(w)
+    @ext(0x06, 0x9b, 0x00, 0x50)
+    model HmTempBufferSetpointSpecialWrite is writeTemp10;
+
+    /** Special enable overrun time 06-028 */
+    @inherit(r)
+    @ext(0x06, 0x9c, 0x00, 0x50)
+    model HmOverrunTimeSpecial {
+      ...limits<SIN>;
+
+      @unit("h")
+      value: SIN;
+    }
+
+    /** Special enable overrun time 06-028 */
+    @inherit(w)
+    @ext(0x06, 0x9c, 0x00, 0x50)
+    model HmOverrunTimeSpecialWrite {
+      @unit("h")
+      value: SIN;
+    }
+
+    /** Hot water maximum temperature solar charging 08-059 */
+    @inherit(r)
+    @ext(0x08, 0xbb, 0x00, 0x50)
+    model HmHwTempMaxSolar is readTemp10;
+
+    /** Hot water maximum temperature solar charging 08-059 */
+    @inherit(w)
+    @ext(0x08, 0xbb, 0x00, 0x50)
+    model HmHwTempMaxSolarWrite is writeTemp10;
+
+    /** Setpoint reduction with active solar 08-072 */
+    @inherit(r)
+    @ext(0x08, 0xc8, 0x00, 0x50)
+    model HmSetpointSolarOffset {
+      ...limits<SIN>;
+
+      @unit("K")
+      value: SIN;
+    }
+
+    /** Setpoint reduction with active solar 08-072 */
+    @inherit(w)
+    @ext(0x08, 0xc8, 0x00, 0x50)
+    model HmSetpointSolarOffsetWrite {
+      @unit("K")
+      value: SIN;
+    }
+
+    /** Solar power for setpoint reduction 08-073 */
+    @inherit(r)
+    @ext(0x08, 0xc9, 0x00, 0x50)
+    model HmOutputSetpointOffset is readPower10;
+
+    /** Solar power for setpoint reduction 08-073 */
+    @inherit(w)
+    @ext(0x08, 0xc9, 0x00, 0x50)
+    model HmOutputSetpointOffsetWrite is writePower10;
+
+    /** Hot water minimum temperature with active solar 08-079 */
+    @inherit(r)
+    @ext(0x08, 0xcf, 0x00, 0x50)
+    model HmHwTempMinSolar is readTemp10;
+
+    /** Hot water minimum temperature with active solar 08-079 */
+    @inherit(w)
+    @ext(0x08, 0xcf, 0x00, 0x50)
+    model HmHwTempMinSolarWrite is writeTemp10;
+
+    /** Buffer diverter valve 22-065 */
+    @inherit(r)
+    @ext(0x16, 0xc1, 0x00, 0x50)
+    model HmDiverterValveBuffer {
+      ...limits<SIN>;
+
+      /** Output for the buffer diverter valve */
+      @values(Values_OnOff)
+      value: status;
+    }
+  }
+  /** Global functions */
+  namespace Gf {
     /** default *r */
     @zz(0x15)
-    @base(0x6, 0x21, 0x7b)
-    model r {}
-  }
-  @condition(Globals.Parameter_level.status, "'Expert Level'")
-  namespace Wm_relais2.expertlevel {
-    /** Umlenkventil Puffer 22-065 */
-    @inherit(r)
-    @ext(0x80, 0, 0x10)
-    model Umlenkventil_puffer {
-      parameters: parameter1;
-
-      /** Stellgröße für eine Heizkreispumpe */
-      status: status;
-    }
-  }
-  namespace Gf_ping {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21)
+    @base(0x06, 0x21)
     model r {}
 
-    /** Datum 02-070 */
+    /** Date 02-070 */
     @inherit(r)
-    @ext(0x2, 0xc6, 0, 0x40)
-    model Date {
-      parameters: parameter1;
+    @ext(0x02, 0xc6, 0x00, 0x40)
+    model GlobalDate {
+      ...limits<SIN>;
 
-      /** Zustand Wärmemanagerfunktion */
-      date: DAY;
+      /** Date */
+      value: temdate;
     }
 
-    /** Uhrzeit 02-072 */
+    /** Time 02-072 */
     @inherit(r)
-    @ext(0x2, 0xc8, 0, 0x40)
-    model Time {
-      parameters: parameter_time;
+    @ext(0x02, 0xc8, 0x00, 0x40)
+    model GlobalTime {
+      ...limits<MIN>;
 
-      /** Uhrzeit */
-      time: MIN;
+      /** Time */
+      value: MIN;
     }
 
-    /** Wochentag 02-073 */
+    /** Weekday 02-073 */
     @inherit(r)
-    @ext(0x2, 0xc9, 0, 0x40)
-    model Wd {
-      parameters: parameter_wd;
+    @ext(0x02, 0xc9, 0x00, 0x40)
+    model GlobalWeekday {
+      ...limits1<BDY>;
 
-      /** Wochentag */
-      day: BDY;
-    }
-  }
-  namespace Gf_stat {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x78)
-    model r {}
-
-    /** Aussentemperatur 00-000 */
-    @inherit(r)
-    @ext(0x80, 0, 0)
-    model At {
-      parameters: parameter_temp10;
-
-      /** Aussentemperatur */
-      temp: temp10;
+      /** Weekday */
+      value: BDY;
     }
 
-    /** Warmwassertemperatur 00-004 */
+    /** Save sensor configuration 04-000 */
     @inherit(r)
-    @ext(0x81, 0, 0)
-    model Ww_temp_ist {
-      parameters: parameter1;
+    @ext(0x04, 0x80, 0x00, 0x40)
+    model GlobalSensorSave is readStatus;
 
-      /** Obere Warmwasserspeichertemperatur */
-      temp: temp10;
+    /** Commands 04-045 */
+    @inherit(r)
+    @ext(0x04, 0xad, 0x00, 0x40)
+    model GlobalCommands {
+      ...limits<SIN>;
+
+      @values(Values_GlobalCommands)
+      value: status;
     }
 
-    /** Vorlauftemperatur Wärmeerzeuger 00-007 */
+    /** Screed drying program mode 04-060 */
     @inherit(r)
-    @ext(0x82, 0, 0)
-    model Vl_temp_ist {
-      parameters: parameter_temp10;
+    @ext(0x04, 0xbc, 0x00, 0x40)
+    model GlobalModeDrying is readStatus;
 
-      /** Wärmeerzeuger Vorlauftemperatur */
-      temp: temp10;
-    }
-
-    /** Rücklauftemperatur Wärmeerzeuger 00-008 */
+    /** Global function application type 04-076 */
     @inherit(r)
-    @ext(0x83, 0, 0)
-    model Rl_temp_ist {
-      parameters: parameter_temp10;
+    @ext(0x04, 0xcc, 0x00, 0x40)
+    model GlobalApplicationType is readStatus;
 
-      /** Wärmeerzeuger Rücklauftemperatur */
-      temp: temp10;
-    }
-
-    /** Wärmequelle Austrittstemperatur 00-070 */
+    /** Hydraulic application 04-077 */
     @inherit(r)
-    @ext(0x84, 0, 0)
-    model Wq_temp_out {
-      parameters: parameter_temp10;
+    @ext(0x04, 0xcd, 0x00, 0x40)
+    model GlobalHydraulicApplication is readStatus;
 
-      /** Wärmequellen Austrittstemperatur vom Verdampfer */
-      temp: temp10;
-    }
-
-    /** Wärmequelle Eintrittstemperatur 00-071 */
+    /** Software version 04-092 */
     @inherit(r)
-    @ext(0x85, 0, 0)
-    model Wq_temp_in {
-      parameters: parameter_temp10;
-
-      /** Wärmequellen Eintrittstemperatur zum Verdampfer */
-      temp: temp10;
-    }
-
-    /** Heissgastemperatur 00-072 */
-    @inherit(r)
-    @ext(0x86, 0, 0)
-    model Temp_hg {
-      parameters: parameter_temp10;
-
-      /** Heissgastemperatur im Kältekreis */
-      temp: temp10;
-    }
-
-    /** Anlagetemperatur 00-107 */
-    @inherit(r)
-    @ext(0x87, 0, 0)
-    model Anlage_temp {
-      parameters: parameter_temp10;
-
-      /** Anlagen Vorlauftemperatur für Heizbetrieb (Verteiler) */
-      temp: temp10;
-    }
-
-    /** Anlagetemperatur Sollwert 01-107 */
-    @inherit(r)
-    @ext(0x88, 0, 0)
-    model Anlage_solltemp_heizung {
-      parameters: parameter_temp10;
-
-      /** Berechneter Sollwert für die Anlagenvorlauftemperatur Heizbetrieb */
-      temp: temp10;
-    }
-  }
-  namespace Gf_param1 {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x64)
-    model r {}
-  }
-  @condition(Globals.Parameter_level.status, "'User Level'")
-  namespace Gf_param1.userlevel {
-    /** Fühlerkonfiguration speichern 04-000 */
-    @inherit(r)
-    @ext(0x80, 0, 0)
-    model Fuehler_speichern {
-      parameters: parameter1;
-      status: status;
-    }
-
-    /** Kommandos 04-045 */
-    @inherit(r)
-    @ext(0x81, 0, 0)
-    model Kommandos {
-      parameters: parameter1;
-      status: status;
-    }
-
-    /** Austrocknungsprogramm Modus 04-060 */
-    @inherit(r)
-    @ext(0x82, 0, 0)
-    model Modus_austrocknung {
-      parameters: parameter1;
-      status: status;
-    }
-
-    /** Applikationstyp Globalfunktion 04-076 */
-    @inherit(r)
-    @ext(0x83, 0, 0)
-    model Applikationstyp {
-      parameters: parameter1;
-      status: status;
-    }
-
-    /** Hydraulikapplikation 04-077 */
-    @inherit(r)
-    @ext(0x84, 0, 0)
-    model Hydraulikapplikation {
-      parameters: parameter1;
-      status: status;
-    }
-
-    /** SW Version 04-092 */
-    @inherit(r)
-    @ext(0x85, 0, 0)
-    model Version_sw {
-      parameters: parameter1;
+    @ext(0x04, 0xdc, 0x00, 0x40)
+    model GlobalVersionSoftware {
+      ...limits<SIN>;
 
       @divisor(100)
       value: UIN;
     }
 
-    /** HW Version 04-093 */
+    /** Hardware version 04-093 */
     @inherit(r)
-    @ext(0x86, 0, 0)
-    model Version_hw {
-      parameters: parameter1;
+    @ext(0x04, 0xdd, 0x00, 0x40)
+    model GlobalVersionHardware {
+      ...limits<SIN>;
 
       @divisor(100)
       value: UIN;
     }
 
-    /** SW ID Nr. 04-094 */
+    /** Software ID 04-094 */
     @inherit(r)
-    @ext(0x87, 0, 0)
-    model Idnr_sw {
-      parameters: parameter1;
-      value: UIN;
+    @ext(0x04, 0xde, 0x00, 0x40)
+    model GlobalIdNumberSoftware is readNumber;
+
+    /** Collective fault 01-099 */
+    @inherit(r)
+    @ext(0x01, 0xe3, 0x00, 0x40)
+    model GlobalCollectiveError {
+      ...limits<SIN>;
+
+      /** Collective fault output */
+      @values(Values_OnOff)
+      value: status;
     }
   }
-  namespace Gf_param2 {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x64)
-    model r {}
-  }
-  @condition(Globals.Parameter_level.status, "'Expert Level'")
-  namespace Gf_param2.expertlevel {
-    /** Fühlerkonfiguration speichern 04-000 */
+  @condition(Globals.GlobalAccessLevel.value, "'expert'")
+  namespace Gf.expertlevel {
+    /** Setpoint input function assignment 04-002 */
     @inherit(r)
-    @ext(0x80, 0, 0)
-    model Fuehler_speichern {
-      parameters: parameter1;
-      status: status;
+    @ext(0x04, 0x82, 0x00, 0x40)
+    model GlobalAssignmentSetpointInlet is readNumber;
+
+    /** eBUS unit number 04-020 */
+    @inherit(r)
+    @ext(0x04, 0x94, 0x00, 0x40)
+    model GlobalUnitNumber is readStatus;
+
+    /** Multi-function output MFA 1 04-030 */
+    @inherit(r)
+    @ext(0x04, 0x9e, 0x00, 0x40)
+    model GlobalMultiFunctionOutput1 is readStatus;
+
+    /** Multi-function output MFA 2 04-031 */
+    @inherit(r)
+    @ext(0x04, 0x9f, 0x00, 0x40)
+    model GlobalMultiFunctionOutput2 is readStatus;
+
+    /** Setpoint output function assignment 04-037 */
+    @inherit(r)
+    @ext(0x04, 0xa5, 0x00, 0x40)
+    model GlobalAssignmentSetpointOutlet is readStatus;
+
+    /** Minimum DC output 1 04-038 */
+    @inherit(r)
+    @ext(0x04, 0xa6, 0x00, 0x40)
+    model GlobalMinDcOutput1 is readVoltage10;
+
+    /** Maximum DC output 1 04-039 */
+    @inherit(r)
+    @ext(0x04, 0xa7, 0x00, 0x40)
+    model GlobalMaxDcOutput1 is readVoltage10;
+
+    /** Service password 04-040 */
+    @inherit(r)
+    @ext(0x04, 0xa8, 0x00, 0x40)
+    model GlobalServicePassword is readNumber;
+
+    /** Flow setpoint rise heat-up phase 04-061 */
+    @inherit(r)
+    @ext(0x04, 0xbd, 0x00, 0x40)
+    model GlobalFlowSetpointSlopeHeatUpPhase {
+      ...limits<num10>;
+
+      @unit("K/d")
+      @divisor(10)
+      value: SIN;
     }
 
-    /** Sollwerteingang Funktionszuordnung 04-002 */
+    /** Flow setpoint drop cool-down phase 04-062 */
     @inherit(r)
-    @ext(0x81, 0, 0)
-    model Zuordn_sollwert_in {}
+    @ext(0x04, 0xbe, 0x00, 0x40)
+    model GlobalFlowSetpointDropCooling {
+      ...limits<num10>;
 
-    /** eBus Unit Nummer 04-020 */
-    @inherit(r)
-    @ext(0x82, 0, 0)
-    model Unit_nr {}
-
-    /** Multifunktionsausgang MFA 1 04-030 */
-    @inherit(r)
-    @ext(0x83, 0, 0)
-    model Mfa1 {}
-
-    /** Multifunktionsausgang MFA 2 04-031 */
-    @inherit(r)
-    @ext(0x84, 0, 0)
-    model Mfa2 {}
-
-    /** Sollwertausgang Funktionszuordnung 04-037 */
-    @inherit(r)
-    @ext(0x85, 0, 0)
-    model Zuordn_sollwert_out {}
-
-    /** Minimalwert DC Ausgang 1 04-038 */
-    @inherit(r)
-    @ext(0x86, 0, 0)
-    model Min_dc1 {}
-
-    /** Maximalwert DC Ausgang 1 04-039 */
-    @inherit(r)
-    @ext(0x87, 0, 0)
-    model Max_dc1 {}
-
-    /** Service Passwort 04-040 */
-    @inherit(r)
-    @ext(0x88, 0, 0)
-    model Service_passwort {}
-
-    /** Kommandos 04-045 */
-    @inherit(r)
-    @ext(0x89, 0, 0)
-    model Kommandos {
-      parameters: parameter1;
-      status: status;
+      @unit("K/d")
+      @divisor(10)
+      value: SIN;
     }
 
-    /** Austrocknungsprogramm Modus 04-060 */
+    /** Flow setpoint hold phase 04-063 */
     @inherit(r)
-    @ext(0x8a, 0, 0)
-    model Modus_austrocknung {
-      parameters: parameter1;
-      status: status;
+    @ext(0x04, 0xbf, 0x00, 0x40)
+    model GlobalFlowSetpointHoldPhase is readTemp10;
+
+    /** Duration hold phase 04-064 */
+    @inherit(r)
+    @ext(0x04, 0xc0, 0x00, 0x40)
+    model GlobalDurationHoldPhase {
+      ...limits1<days10_uch>;
+      value: days10_uch;
+      @maxLength(1) ign: IGN;
     }
 
-    /** Vorlaufsollwertsteigung Aufheizphase 04-061 */
+    /** Setpoint output function assignment 2 04-107 */
     @inherit(r)
-    @ext(0x8b, 0, 0)
-    model Vl_sw_steigung_aufheizen {}
+    @ext(0x04, 0xeb, 0x00, 0x40)
+    model GlobalAssignmentSetpointOut2 is readStatus;
 
-    /** Vorlaufsollwertabfall Abkühlphase 04-062 */
+    /** Minimum DC output 2 04-108 */
     @inherit(r)
-    @ext(0x8c, 0, 0)
-    model Vl_sw_abfall_kuehlen {}
+    @ext(0x04, 0xec, 0x00, 0x40)
+    model GlobalMinDcOutput2 is readVoltage10;
 
-    /** Vorlaufsollwert Beharrungsphase 04-063 */
+    /** Maximum DC output 2 04-109 */
     @inherit(r)
-    @ext(0x8d, 0, 0)
-    model Vl_sw_beharrung {}
+    @ext(0x04, 0xed, 0x00, 0x40)
+    model GlobalMaxDcOutput2 is readVoltage10;
 
-    /** Dauer Beharrungsphase 04-064 */
+    /** Pulse input unit 17-000 */
     @inherit(r)
-    @ext(0x8e, 0, 0)
-    model Dauer_beharrung {}
+    @ext(0x11, 0x80, 0x00, 0x40)
+    model GlobalUnitPulseRate is readStatus;
 
-    /** Applikationstyp Globalfunktion 04-076 */
+    /** Pulse rate 17-001 */
     @inherit(r)
-    @ext(0x8f, 0, 0)
-    model Applikationstyp {
-      parameters: parameter1;
-      status: status;
-    }
+    @ext(0x11, 0x81, 0x00, 0x40)
+    model GlobalPulseRate is readNumber;
 
-    /** Hydraulikapplikation 04-077 */
+    /** District line pump 01-063 */
     @inherit(r)
-    @ext(0x90, 0, 0)
-    model Hydraulikapplikation {
-      parameters: parameter1;
-      status: status;
-    }
+    @ext(0x01, 0xbf, 0x00, 0x40)
+    model GlobalRemoteLinePump {
+      ...limits<SIN>;
 
-    /** SW Version 04-092 */
-    @inherit(r)
-    @ext(0x91, 0, 0)
-    model Version_sw {
-      parameters: parameter1;
-
-      @divisor(100)
-      value: UIN;
-    }
-
-    /** HW Version 04-093 */
-    @inherit(r)
-    @ext(0x92, 0, 0)
-    model Version_hw {
-      parameters: parameter1;
-
-      @divisor(100)
-      value: UIN;
-    }
-
-    /** SW ID Nr. 04-094 */
-    @inherit(r)
-    @ext(0x93, 0, 0)
-    model Idnr_sw {
-      parameters: parameter1;
-      value: UIN;
-    }
-
-    /** Sollwertausgang Funktionszuordnung 2 04-107 */
-    @inherit(r)
-    @ext(0x94, 0, 0)
-    model Zuordn_sollwert_out2 {}
-
-    /** Minimalwert DC Ausgang 2 04-108 */
-    @inherit(r)
-    @ext(0x95, 0, 0)
-    model Min_dc2 {}
-
-    /** Maximalwert DC Ausgang 2 04-109 */
-    @inherit(r)
-    @ext(0x96, 0, 0)
-    model Max_dc2 {}
-
-    /** Einheit Impulseingang 17-000 */
-    @inherit(r)
-    @ext(0x97, 0, 0)
-    model Einheit_impuls {}
-
-    /** Impulsrate 17-001 */
-    @inherit(r)
-    @ext(0x98, 0, 0)
-    model Impulsrate {}
-  }
-  namespace Gf_relais1 {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x74)
-    model r {}
-  }
-  @condition(Globals.Parameter_level.status, "'User Level'")
-  namespace Gf_relais1.userlevel {
-    /** Sammelstörung 01-099 */
-    @inherit(r)
-    @ext(0x80, 0, 0)
-    model Sammelstoerung {
-      parameters: parameter1;
-
-      /** Stellgröße für eine Heizkreispumpe */
-      status: status;
-    }
-  }
-  namespace Gf_relais2 {
-    /** default *r */
-    @zz(0x15)
-    @base(0x6, 0x21, 0x74)
-    model r {}
-  }
-  @condition(Globals.Parameter_level.status, "'Expert Level'")
-  namespace Gf_relais2.expertlevel {
-    /** Fernleitungspumpe 01-063 */
-    @inherit(r)
-    @ext(0x80, 0, 0)
-    model Fernleitungspumpe {
-      parameters: parameter1;
-
-      /** Stellgröße für eine Heizkreispumpe */
-      status: status;
-    }
-
-    /** Sammelstörung 01-099 */
-    @inherit(r)
-    @ext(0x81, 0, 0)
-    model Sammelstoerung {
-      parameters: parameter1;
-
-      /** Stellgröße für eine Heizkreispumpe */
-      status: status;
+      /** Output for the district line pump */
+      @values(Values_OnOff)
+      value: status;
     }
   }
 }
